@@ -8,8 +8,7 @@ score (allow / review / hold) **before the orders ship**. It also reads *how* ea
 happened (timing, IP block, card type, codes), which catches bot rings that use a fresh,
 real-looking identity on every order.
 
-**Motivation.** This started from watching limited drops at YoungLA, a fitness apparel
-brand on Shopify, sell out to bots and resellers. devguard isn't affiliated with any brand,
+**Motivation.** This started from watching limited drops at YoungLA sell out to bots and resellers. devguard isn't affiliated with any brand,
 and everything here was built and tested on synthetic data and a development store.
 
 Pure Python standard library, no dependencies (Python 3.10+).
