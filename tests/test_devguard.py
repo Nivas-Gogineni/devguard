@@ -1,0 +1,383 @@
+import base64
+import hashlib
+import hmac
+import os
+import unittest
+from unittest import mock
+
+from devguard.cluster import cluster_orders, streets_match
+from devguard.normalize import normalize_email, normalize_phone, parse_address
+from devguard.score import score_cluster
+from devguard.signals import DropConfig, subnet_of
+from devguard.webhook import verify_hmac
+from datetime import datetime, timedelta, timezone
+
+GO = datetime(2026, 11, 28, 17, 0, tzinfo=timezone.utc)
+CFG = DropConfig(go_live=GO, virtual_card_bins={"999101"})
+
+
+def ring_order(i, secs, ip, ua="Mozilla/5.0 Chrome/131", bin_="999101"):
+    o = order(i, f"buyer{i}@gmail.com", f"{100 + i} Oak St", zip_=f"9{i:04d}", first=f"N{i}")
+    o["created_at"] = (GO + timedelta(seconds=secs)).isoformat()
+    o["client_details"] = {"browser_ip": ip, "user_agent": ua}
+    o["payment_details"] = {"credit_card_bin": bin_, "credit_card_number": f"•••• {1000 + i}"}
+    o["line_items"] = [{"variant_id": 44, "quantity": 1}]
+    return o
+
+
+def order(i, email, a1, a2="", zip_="90012", first="A", last="B", phone=None, qty=1):
+    return {"id": i, "email": email, "phone": phone,
+            "shipping_address": {"first_name": first, "last_name": last, "address1": a1,
+                                 "address2": a2, "zip": zip_},
+            "line_items": [{"quantity": qty}]}
+
+
+class Normalize(unittest.TestCase):
+    def test_gmail_dots_and_plus(self):
+        self.assertEqual(normalize_email("J.Ohn.Doe+drop7@googlemail.com").canonical,
+                         "johndoe@gmail.com")
+
+    def test_non_gmail_keeps_dots(self):
+        self.assertEqual(normalize_email("j.doe+x@outlook.com").canonical, "j.doe@outlook.com")
+
+    def test_phone(self):
+        self.assertEqual(normalize_phone("+1 (213) 555-0199"), "2135550199")
+
+    def test_address_jig_prefix_suffix_unit(self):
+        a = parse_address({"address1": "XKQ 123 North Main Street Apt. 4", "zip": "90012-1234"})
+        self.assertEqual((a.house, a.street_core, a.suffix, a.unit, a.zip5),
+                         ("123", "main", "st", "4", "90012"))
+        self.assertTrue(a.has_junk)
+
+    def test_unit_in_line2_and_hash(self):
+        self.assertEqual(parse_address({"address1": "123 Main St", "address2": "#04"}).unit, "4")
+        self.assertEqual(parse_address({"address1": "123 Main St", "address2": "Attn Bob"}).unit, "")
+
+    def test_court_street_keeps_name(self):
+        self.assertEqual(parse_address({"address1": "9 Court St"}).street_core, "court")
+
+    def test_street_typos(self):
+        self.assertTrue(streets_match("main", "mian"))
+        self.assertTrue(streets_match("washington", "washngton"))
+        self.assertFalse(streets_match("oak", "elm"))
+
+
+class Clustering(unittest.TestCase):
+    def test_jigged_orders_link(self):
+        orders = [order(1, "joe.smith@gmail.com", "123 Main St Apt 4", first="Joe"),
+                  order(2, "joesmith+2@gmail.com", "QZX 123 Mian Street", first="Ann"),
+                  order(3, "x@y.com", "123 Main St", "#4", first="Bo")]
+        clusters = cluster_orders(orders)
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(score_cluster(clusters[0]).decision, "hold")
+
+    def test_neighbours_in_different_units_do_not_link(self):
+        orders = [order(1, "a@gmail.com", "50 Oak Ave Apt 101"),
+                  order(2, "b@gmail.com", "50 Oak Ave Apt 205")]
+        self.assertEqual(len(cluster_orders(orders)), 2)
+
+    def test_household_of_two_is_not_held(self):
+        orders = [order(1, "mom@gmail.com", "8 Elm St", first="Ana", last="Ruiz"),
+                  order(2, "kid@yahoo.com", "8 Elm Street", first="Leo", last="Ruiz")]
+        (c,) = cluster_orders(orders)
+        self.assertNotEqual(score_cluster(c).decision, "hold")
+
+
+def repeat(i, variant=1, qty=1, at="2026-12-20T20:00:00+00:00"):
+    o = order(i, "joe.smith@gmail.com", "123 Main St Apt 4", first="Joe", last="Smith", qty=qty)
+    o["created_at"] = at
+    o["line_items"] = [{"variant_id": variant, "quantity": qty}]
+    return o
+
+
+class RepeatCustomer(unittest.TestCase):
+    def verdict(self, orders):
+        (c,) = cluster_orders(orders)
+        return score_cluster(c)
+
+    def test_two_orders_within_limit_allowed(self):
+        v = self.verdict([repeat(1), repeat(2, variant=2, at="2026-12-20T20:03:00+00:00")])
+        self.assertEqual(v.decision, "allow")
+
+    def test_over_limit_goes_to_review_not_hold(self):
+        v = self.verdict([repeat(i, variant=i, at=f"2026-12-20T20:0{i}:00+00:00")
+                          for i in range(1, 4)])
+        self.assertEqual(v.decision, "review")
+        self.assertTrue(any("cancel 1 extra" in r for r in v.reasons))
+
+    def test_double_checkout_flagged_as_duplicate(self):
+        v = self.verdict([repeat(1), repeat(2, at="2026-12-20T20:00:40+00:00")])
+        self.assertEqual(v.decision, "review")
+        self.assertTrue(any("double checkout" in r for r in v.reasons))
+
+    def test_far_over_limit_is_held(self):
+        v = self.verdict([repeat(i, variant=i, qty=2, at=f"2026-12-20T20:0{i}:00+00:00")
+                          for i in range(1, 4)])
+        self.assertEqual(v.decision, "hold")
+
+    def test_changing_any_detail_is_not_a_plain_repeat(self):
+        b = repeat(2, variant=2)
+        b["email"] = "joesmith+2@gmail.com"
+        v = self.verdict([repeat(1), b])
+        self.assertNotEqual(v.decision, "allow")
+        self.assertFalse(any("same customer" in r for r in v.reasons))
+
+
+class Behavior(unittest.TestCase):
+    def test_subnet(self):
+        self.assertEqual(subnet_of("203.0.113.77"), "203.0.113.0/24")
+        self.assertEqual(subnet_of("2001:db8:1:2::5"), "2001:db8:1::/48")
+        self.assertIsNone(subnet_of("not-an-ip"))
+
+    def test_fresh_identity_ring_links_by_proxy_burst(self):
+        orders = [ring_order(i, 1 + i % 5, f"198.51.100.{10 + i}") for i in range(6)]
+        clusters = cluster_orders(orders, CFG)
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(score_cluster(clusters[0], CFG).decision, "hold")
+
+    def test_campus_spread_over_time_is_not_linked_or_held(self):
+        orders = [ring_order(i, 600 * (i + 1), f"198.51.100.{10 + i}", bin_="414720")
+                  for i in range(6)]
+        clusters = cluster_orders(orders, CFG)
+        self.assertEqual(len(clusters), 6)
+        self.assertTrue(all(score_cluster(c, CFG).decision == "allow" for c in clusters))
+
+    def test_automation_user_agent_alone_reviews(self):
+        (c,) = cluster_orders([ring_order(1, 3000, "192.0.2.4", ua="python-requests/2.32",
+                                          bin_="414720")], CFG)
+        self.assertNotEqual(score_cluster(c, CFG).decision, "allow")
+
+
+TSV = "\n".join([
+    "1.0.0.0\t1.0.0.255\t64600\tUS\tNorthStar Cable",
+    "5.0.0.0\t5.0.0.255\t65100\tUS\tNimbus Hosting LLC",
+    "6.0.0.0\t6.0.0.255\t65200\tUS\tAKAMAI-AS Private Relay",
+    "7.0.0.0\t7.0.0.255\t65000\tUS\tLakeview Broadband LLC",
+    "8.0.0.0\t8.0.0.255\t0\tNone\tNot routed",
+    "2001:db8::\t2001:db8::ffff\t64601\tUS\tPacific Broadband",
+])
+
+
+class Asn(unittest.TestCase):
+    def setUp(self):
+        import os, tempfile
+        from devguard.asn import AsnDB
+        fd, self.path = tempfile.mkstemp(suffix=".tsv")
+        os.write(fd, TSV.encode()); os.close(fd)
+        self.db = AsnDB(self.path, proxy_asns=[65000])
+
+    def test_lookup_and_kinds(self):
+        self.assertEqual(self.db.lookup("1.0.0.9").asn, 64600)
+        self.assertIsNone(self.db.lookup("1.0.0.9").kind)
+        self.assertEqual(self.db.lookup("5.0.0.9").kind, "hosting")
+        self.assertEqual(self.db.lookup("6.0.0.9").kind, "relay")
+        self.assertEqual(self.db.lookup("7.0.0.9").kind, "proxy")
+        self.assertEqual(self.db.lookup("2001:db8::5").asn, 64601)
+        self.assertIsNone(self.db.lookup("8.0.0.9"))   # not routed
+        self.assertIsNone(self.db.lookup("9.9.9.9"))   # gap
+        self.assertIsNone(self.db.lookup("junk"))
+
+    def test_datacenter_alone_is_not_held(self):
+        cfg = DropConfig(go_live=GO, asn_db=self.db)
+        (c,) = cluster_orders([ring_order(1, 4000, "5.0.0.20", bin_="414720")], cfg)
+        v = score_cluster(c, cfg)
+        self.assertEqual(v.decision, "allow")
+        self.assertTrue(any("datacenter" in r for r in v.reasons))
+
+    def test_proxy_network_burst_vs_consumer_isp_all_day(self):
+        from devguard.signals import burst_concentrated_asns, extract
+        rows = []
+        for i in range(5):  # proxy ASN: all five buyers only at release
+            rows.append((f"p{i}", extract(ring_order(i, 2, f"7.0.0.{i + 1}"), None, self.db), True))
+        for i in range(12):  # consumer ISP: 4 at release, 8 later
+            rows.append((f"c{i}", extract(ring_order(i, 0, f"1.0.0.{i + 1}"), None, self.db), i < 4))
+        self.assertEqual(burst_concentrated_asns(rows), {65000})
+
+    def test_private_relay_users_never_link(self):
+        cfg = DropConfig(go_live=GO, asn_db=self.db)
+        orders = [ring_order(i, 3 + i, f"6.0.0.{i + 1}", bin_="414720") for i in range(6)]
+        self.assertEqual(len(cluster_orders(orders, cfg)), 6)
+
+
+class Webhook(unittest.TestCase):
+    def test_hmac(self):
+        body, secret = b'{"id":1}', "s3cret"
+        sig = base64.b64encode(hmac.new(secret.encode(), body, hashlib.sha256).digest()).decode()
+        self.assertTrue(verify_hmac(body, sig, secret))
+        self.assertFalse(verify_hmac(body + b" ", sig, secret))
+
+
+class Shopify202610(unittest.TestCase):
+    """2026-10 order payloads: no payment_details, no customer.orders_count."""
+
+    def payload(self):
+        return {"id": 9001, "created_at": "2026-12-21T17:00:03+00:00", "browser_ip": "203.0.113.9",
+                "email": "a@example.com", "customer": {"id": 5, "created_at": "2024-01-01T00:00:00+00:00"},
+                "line_items": [{"variant_id": 1, "quantity": 1}]}
+
+    def test_payload_without_card_still_extracts(self):
+        from devguard.signals import extract
+        b = extract(self.payload(), None)
+        self.assertEqual(b.ip, "203.0.113.9")       # top-level browser_ip fallback
+        self.assertIsNone(b.card)
+        self.assertFalse(b.guest)
+
+    def test_needs_enrichment(self):
+        from devguard.shopify import needs_enrichment
+        self.assertTrue(needs_enrichment(self.payload()))
+        old = dict(self.payload(), payment_details={"credit_card_bin": "411111"},
+                   customer={"id": 5, "orders_count": 3})
+        self.assertFalse(needs_enrichment(old))
+
+    def test_apply_enrichment(self):
+        from devguard.shopify import apply_enrichment
+        from devguard.signals import extract
+        data = {"order": {"clientIp": "198.51.100.4",
+                          "customer": {"numberOfOrders": "4", "createdAt": "2024-01-01T00:00:00Z"},
+                          "transactions": [
+                              {"kind": "SALE", "status": "FAILURE",
+                               "paymentDetails": {"bin": "999999", "number": "•••• 0000"}},
+                              {"kind": "SALE", "status": "SUCCESS",
+                               "paymentDetails": {"bin": "999101", "number": "•••• •••• •••• 4242",
+                                                  "company": "Visa"}}]}}
+        o = apply_enrichment(self.payload(), data)
+        self.assertEqual(o["customer"]["orders_count"], 3)   # excludes this order
+        b = extract(o, None)
+        self.assertEqual(b.card, ("999101", "4242"))          # failed attempt skipped
+        self.assertEqual(b.prior_orders, 3)
+
+    def test_enrich_is_noop_without_credentials(self):
+        from devguard import shopify
+        with mock.patch.dict(os.environ, {}, clear=True):
+            p = self.payload()
+            self.assertEqual(shopify.enrich(dict(p)), p)
+
+    def test_default_api_version(self):
+        import importlib
+        from devguard import shopify
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(importlib.reload(shopify).API_VERSION, "2026-10")
+        importlib.reload(shopify)
+
+class Replay(unittest.TestCase):
+    def test_shift_keeps_gaps(self):
+        from devguard.replay import shift_drop, _dt
+        orders = [{"id": 1, "created_at": "2026-11-28T17:00:05+00:00",
+                   "customer": {"created_at": "2026-11-28T16:00:05+00:00"}},
+                  {"id": 2, "created_at": "2026-11-28T18:00:00+00:00"}]
+        drop = {"go_live": "2026-11-28T17:00:00+00:00", "restocks": ["2026-11-28T17:45:00+00:00"]}
+        end = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        o, d = shift_drop(orders, drop, end)
+        self.assertEqual(_dt(o[1]["created_at"]), end)
+        self.assertEqual((_dt(o[0]["created_at"]) - _dt(d["go_live"])).total_seconds(), 5)
+        self.assertEqual((_dt(o[0]["created_at"]) - _dt(o[0]["customer"]["created_at"])).total_seconds(), 3600)
+
+    def test_refuses_remote_url(self):
+        from devguard.replay import send
+        self.assertEqual(send("https://example.com/", "s", "unused.json"), 2)
+
+    def test_summary_counts(self):
+        from devguard.replay import summarize
+        orders = [{"id": 1, "_truth": {"actor": "ring-0", "is_bot": True}},
+                  {"id": 2, "_truth": {"actor": "legit-5", "is_bot": False}}]
+        out = summarize(orders, {"1": "allow", "2": "allow"}, {"1": "hold", "2": "allow"}, [10.0])
+        self.assertIn("eventually: hold                   1      1.000   1.000", out)
+        self.assertIn("at arrival: hold                   0", out)
+
+
+class Sweep(unittest.TestCase):
+    def order(self, oid, email, name, addr1, addr2=""):
+        first, last = name.split()
+        return {"id": oid, "created_at": datetime.now(timezone.utc).isoformat(), "email": email,
+                "customer": {"id": oid + 100, "created_at": "2024-01-01T00:00:00+00:00"},
+                "shipping_address": {"first_name": first, "last_name": last, "address1": addr1,
+                                     "address2": addr2, "zip": "90210"},
+                "line_items": [{"variant_id": 1, "quantity": 1}]}
+
+    def setUp(self):
+        import sqlite3
+        from devguard import webhook
+        self.wh = webhook
+        self.env = mock.patch.dict(os.environ, {}, clear=True)
+        self.env.start()
+        self.con = sqlite3.connect(":memory:")
+        with mock.patch.object(webhook, "DB_PATH", ":memory:"), \
+             mock.patch.object(webhook.sqlite3, "connect", return_value=self.con):
+            webhook.db()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def test_earlier_order_gets_hold_when_linked(self):
+        r1 = self.wh.handle_order(self.order(1, "jo.smith@gmail.com", "Jo Smith", "123 Main St"),
+                                  self.con)
+        self.assertEqual(r1["decision"], "allow")
+        r2 = self.wh.handle_order(self.order(2, "josmith+2@gmail.com", "Joe Smyth",
+                                             "XQ7 123 Main Street", "Apt 4"), self.con)
+        self.assertEqual(r2["decision"], "hold")
+        self.assertEqual([c["id"] for c in r2["changed"]], ["1"])
+        stored = dict(self.con.execute("SELECT id, decision FROM orders"))
+        self.assertEqual(stored, {"1": "hold", "2": "hold"})
+
+    def test_retry_keeps_stored_decision(self):
+        o1 = self.order(1, "jo.smith@gmail.com", "Jo Smith", "123 Main St")
+        self.wh.handle_order(o1, self.con)
+        self.wh.handle_order(self.order(2, "josmith+2@gmail.com", "Joe Smyth",
+                                        "XQ7 123 Main Street", "Apt 4"), self.con)
+        again = self.wh.handle_order(o1, self.con)   # Shopify re-delivers order 1
+        self.assertEqual(again["changed"], [])          # no re-tag churn
+
+    def test_tags_for(self):
+        self.assertEqual(self.wh.tags_for("allow", 10), [])
+        self.assertEqual(self.wh.tags_for(None, None), [])
+        self.assertEqual(self.wh.tags_for("hold", 75), ["devguard-hold", "devguard-score-75"])
+
+
+class EngineMatchesBatch(unittest.TestCase):
+    """The incremental engine must give the same groups and verdicts as cluster_orders,
+    both at the end and order by order (re-scoring only the groups it reports)."""
+
+    def test_small_drop_with_every_tactic(self):
+        import json
+        import tempfile
+        from devguard import synth
+        from devguard.cluster import cluster_orders
+        from devguard.engine import Engine
+        from devguard.replay import size_args
+        orders, drop, asn = synth.generate(seed=4, **size_args("small"))
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, drop["asn_db"]), "w").write("\n".join(asn) + "\n")
+            json.dump(drop, open(os.path.join(d, "drop.json"), "w"))
+            cfg = DropConfig.load(os.path.join(d, "drop.json"))
+            orders.sort(key=lambda o: o["created_at"])
+            eng, live = Engine(cfg), {}
+            for o in orders:
+                for c in eng.clusters_of(eng.add(o)):
+                    v = score_cluster(c, cfg)
+                    for i in v.order_ids:
+                        live[i] = (v.decision, v.score)
+            batch = {}
+            for c in cluster_orders(orders, cfg):
+                v = score_cluster(c, cfg)
+                for p in c.orders:
+                    batch[p.id] = (v.decision, v.score, frozenset(q.id for q in c.orders))
+            groups = {}
+            for c in eng.clusters():
+                for p in c.orders:
+                    groups[p.id] = frozenset(q.id for q in c.orders)
+        self.assertEqual({i: b[2] for i, b in batch.items()}, groups)
+        self.assertEqual({i: b[:2] for i, b in batch.items()}, live)
+        actors = {o["_truth"]["actor"].split("-")[0] for o in orders}
+        self.assertTrue(set(synth.TACTICS) <= actors)
+
+    def test_retry_is_noop(self):
+        from devguard.engine import Engine
+        eng = Engine()
+        o = {"id": 1, "email": "a@b.com", "line_items": []}
+        eng.add(o)
+        self.assertEqual(eng.add(o), {"1"})
+        self.assertEqual(len(eng), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

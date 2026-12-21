@@ -1,0 +1,10 @@
+# runtime state: the webhook's SQLite store holds real orders from your Shopify store
+*.db
+*.db-shm
+*.db-wal
+# secrets
+.env
+# Python
+__pycache__/
+*.pyc
+.venv/
