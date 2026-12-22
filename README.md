@@ -27,6 +27,8 @@ devguard/
   shopify.py     Admin GraphQL calls: refill fields 2026-10 payloads dropped, add tags
   replay.py      benchmark: up to ~100k labeled orders, in-process or through the webhook
   learn.py       hand-set points vs. weights learned from a public fraud dataset
+  report.py      load a past drop (JSON, Shopify CSV export, webhook database) into a report
+  review.py      local review page: groups, reasons, Hold / Approve, decisions export
 tests/           unit tests
 ```
 
@@ -38,6 +40,28 @@ python3 -m devguard.cli eval data/orders.json --drop data/drop.json # metrics
 python3 -m devguard.cli scan data/orders.json --drop data/drop.json # risky clusters with reasons
 python3 -m unittest discover -s tests -t .
 ```
+
+## Review a drop
+
+```bash
+python3 -m devguard.review data/orders.json --drop data/drop.json   # the synthetic drop
+python3 -m devguard.review orders_export.csv --go-live 2026-11-28T12:00:00-05:00
+```
+
+Then open http://127.0.0.1:8090. Each suspicious group shows why it was flagged and its
+orders; Hold or Approve the whole group or single orders. It is **report only**: decisions are
+saved next to the orders file (`*.reviews.db`) and nothing is sent to Shopify.
+
+- **Spot check** lists 20 random groups devguard would allow. Labelling some of them is the only
+  way to learn what it misses.
+- **Export decisions** gives a CSV of devguard's suggestion next to yours: labels for tuning the
+  points. It leaves out names, full emails and street addresses, but reasons can quote a private
+  email domain or an IP range.
+- **Orders within 48 hours of the drop** are compared (`--hours` changes it).
+- **Shopify's CSV export** (Orders > Export) works, but has no IP, browser, card or account data. On the
+  synthetic drop, holds from a CSV in Shopify's column layout keep precision 1.000 but recall
+  falls from 0.978 to 0.585. Resellers who reuse an identity are found; bot rings that don't are not.
+- The page only answers on your own computer and refuses requests from other websites.
 
 ## What drop bots do, and what devguard checks for
 
@@ -349,4 +373,4 @@ cancelled order stays cancelled). Have the Flow *hold* fulfillment, not cancel.
 - **Real parsing**: swap `parse_address` for libpostal and `normalize_phone` for `phonenumbers`.
 - **Learned scoring**: once there are labeled outcomes (chargebacks, confirmed resellers),
   train a model on the same features and compare it to the rules.
-- **Review UI**: a small page listing held clusters with their reasons and approve/cancel buttons.
+- **Real holds**: let the review page place and release Shopify fulfillment holds.

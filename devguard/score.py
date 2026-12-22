@@ -145,8 +145,9 @@ def _behavior(c: Cluster, cfg: DropConfig, n: int, add, repeat_customer: bool = 
                if p.secs_after_release is not None and p.secs_after_release <= INSTANT_SECONDS]
     if instant and len(instant) * 2 >= n:
         add(15, f"{len(instant)}/{n} checkouts within {INSTANT_SECONDS}s of go-live (pre-armed task)")
-        no_history = [p for p in instant if p.behavior.guest or (p.behavior.prior_orders == 0
-                      and (p.behavior.account_age_hours or 0) < FRESH_ACCOUNT_HOURS)]
+        no_history = [p for p in instant if p.behavior.history_known and (
+                      p.behavior.guest or (p.behavior.prior_orders == 0
+                      and (p.behavior.account_age_hours or 0) < FRESH_ACCOUNT_HOURS))]
         if len(no_history) == len(instant):
             add(10, "instant checkout with no account history (guest or brand-new account)")
     if any(b.automation_ua for b in bs):

@@ -485,5 +485,109 @@ class Learn(unittest.TestCase):
         self.assertEqual(len(after_sweep(rows)), 6)
 
 
+CSV_EXPORT = """Name,Email,Created at,Lineitem quantity,Lineitem name,Lineitem sku,Discount Code,Shipping Name,Shipping Address1,Shipping Address2,Shipping City,Shipping Zip,Shipping Province,Shipping Country,Shipping Phone,Id
+#1001,j.smith+1@gmail.com,2026-11-28 12:00:03 -0500,1,Tee - M,TEE-M,,Jo Smith,123 Main St,,Boston,'02134,MA,US,,9001
+#1001,j.smith+1@gmail.com,,2,Cap,CAP,,,,,,,,,,
+#1002,jsmith@gmail.com,2026-11-28 12:00:04 -0500,1,Tee - M,TEE-M,,Al Jones,XKQ 123 Main Street,,Boston,'02134,MA,US,,9002
+#1003,old@example.com,2026-01-02 09:00:00 -0500,1,Tee - M,TEE-M,,Old Order,9 Elm St,,Boston,'02134,MA,US,,9003
+"""
+
+
+class Review(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+        self.csv = os.path.join(d.name, "orders.csv")
+        with open(self.csv, "w") as f:
+            f.write(CSV_EXPORT)
+        self.cfg = DropConfig(go_live=GO)
+
+    def app(self):
+        from devguard.review import App
+        a = App(self.csv, self.cfg, os.path.join(self.dir, "r.db"))
+        self.addCleanup(a.reviews.con.close)
+        return a
+
+    def test_shopify_csv_import(self):
+        from devguard.report import load_orders
+        os_ = load_orders(self.csv)
+        self.assertEqual([o["id"] for o in os_], ["9001", "9002", "9003"])
+        self.assertEqual([li["quantity"] for li in os_[0]["line_items"]], [1, 2])
+        self.assertEqual(os_[0]["shipping_address"]["zip"], "02134")
+        self.assertEqual(os_[0]["created_at"], "2026-11-28T12:00:03-05:00")
+
+    def test_csv_without_the_right_columns_is_refused(self):
+        from devguard.report import load_orders
+        with open(self.csv, "w") as f:
+            f.write("a,b\n1,2\n")
+        with self.assertRaises(ValueError):
+            load_orders(self.csv)
+
+    def test_report_links_the_drop_and_drops_old_orders(self):
+        r = self.app().report
+        self.assertEqual((r["orders"], len(r["groups"])), (2, 1))
+        g = r["groups"][0]
+        self.assertEqual([o["number"] for o in g["orders"]], ["#1001", "#1002"])
+        # a CSV can't tell guests from members, so it must not claim "no account history"
+        self.assertFalse(any("history" in x["text"] for x in g["reasons"]))
+        self.assertTrue(any("within 10s" in x["text"] for x in g["reasons"]))
+
+    def test_decisions_persist_and_can_be_undone(self):
+        a = self.app()
+        a.decide(["9001", "9002"], "hold")
+        a.decide(["9002"], "approve")
+        self.assertEqual(self.app().labels(), {"9001": "hold", "9002": "approve"})
+        a.decide(["9001"], None)
+        self.assertEqual(a.labels(), {"9002": "approve"})
+        for ids, label in ((["nope"], "hold"), (["9001"], "cancel"), ([], "hold"), ("9001", "hold")):
+            with self.assertRaises(ValueError):
+                a.decide(ids, label)
+
+    def test_reused_order_id_does_not_inherit_a_decision(self):
+        self.app().decide(["9001"], "hold")
+        with open(self.csv, "w") as f:
+            f.write(CSV_EXPORT.replace("12:00:03", "12:00:09"))
+        self.assertEqual(self.app().labels(), {})
+
+    def test_export_has_no_customer_data(self):
+        a = self.app()
+        a.decide(["9001"], "hold")
+        text = a.labels_csv()
+        self.assertIn("9001", text)
+        for private in ("smith", "Main", "02134"):
+            self.assertNotIn(private, text)
+
+    def test_server_refuses_other_sites(self):
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        from devguard.review import Handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.app = self.app()
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+
+        def call(method, path, headers=None, body=None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request(method, path, body, headers or {})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            return r.status
+        js = {"Content-Type": "application/json"}
+        ok = '{"order_ids": ["9001"], "label": "hold"}'
+        self.assertEqual(call("GET", "/api/report"), 200)
+        self.assertEqual(call("GET", "/api/report", {"Host": "evil.example"}), 403)
+        self.assertEqual(call("POST", "/api/decide", {**js, "Origin": "https://evil.example"}, ok), 403)
+        self.assertEqual(call("POST", "/api/decide", {"Content-Type": "text/plain"}, ok), 403)
+        self.assertEqual(srv.app.labels(), {})
+        self.assertEqual(call("POST", "/api/decide", js, ok), 200)
+        self.assertEqual(call("POST", "/api/decide", js, "[1]"), 400)
+
+
 if __name__ == "__main__":
     unittest.main()

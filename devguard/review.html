@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drop review</title>
+<link rel="icon" href="data:,">
+<style nonce="__NONCE__">
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f3; --panel: #ffffff; --ink: #1c211e; --mute: #5c655f; --line: #dcdfda;
+  --pick: #e8eee9; --accent: #1f5c46; --on-accent: #ffffff;
+  --hold: #a3301c; --hold-bg: #fbeae6; --rev: #7a5200; --rev-bg: #faf0d9; --ok: #1f5c46; --ok-bg: #e2f0e8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141715; --panel: #1c201d; --ink: #e7ebe8; --mute: #9da8a1; --line: #313733;
+    --pick: #28302b; --accent: #7cc7a6; --on-accent: #10201a;
+    --hold: #f29a86; --hold-bg: #3b211b; --rev: #e5bd6a; --rev-bg: #352a14; --ok: #7cc7a6; --ok-bg: #1b3328;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+button, a.btn { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 12px; cursor: pointer; text-decoration: none; white-space: nowrap; }
+button:hover, a.btn:hover { border-color: var(--mute); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1, h2, h3, p, ul { margin: 0; }
+h1 { font-size: 20px; } h2 { font-size: 20px; overflow-wrap: anywhere; } h3 { font-size: 15px; }
+.mute { color: var(--mute); }
+header { padding: 16px 24px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center;
+  justify-content: space-between; }
+header .actions { display: flex; gap: 8px; }
+.summary { padding: 0 24px 16px; max-width: 85ch; }
+.summary p + p { margin-top: 6px; }
+.note { font-size: 14px; color: var(--mute); }
+main { display: grid; grid-template-columns: 340px minmax(0, 1fr); border-top: 1px solid var(--line); }
+nav { border-right: 1px solid var(--line); height: calc(100vh - var(--top, 180px)); min-height: 420px;
+  position: sticky; top: 0; display: flex; flex-direction: column; }
+.tabs { display: flex; padding: 10px 12px; gap: 4px; border-bottom: 1px solid var(--line); }
+.tabs button { flex: 1; padding: 5px 4px; border-color: transparent; background: none; }
+.tabs button[aria-pressed=true] { background: var(--pick); font-weight: 600; }
+#list { list-style: none; padding: 0; overflow-y: auto; flex: 1; }
+#list button { width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+  background: none; padding: 10px 16px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; }
+#list button:hover { background: var(--pick); }
+#list button:focus-visible { outline-offset: -2px; }
+#list button[aria-current=true] { background: var(--pick); }
+#list .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+#list .s { font-size: 13px; color: var(--mute); }
+.chip { font-size: 13px; padding: 1px 8px; border-radius: 4px; white-space: nowrap; align-self: center; }
+.chip.hold { background: var(--hold-bg); color: var(--hold); }
+.chip.review { background: var(--rev-bg); color: var(--rev); }
+.chip.allow, .chip.approve { background: var(--ok-bg); color: var(--ok); }
+.empty { padding: 24px 16px; color: var(--mute); }
+#detail { padding: 24px; background: var(--panel); min-width: 0; }
+.head { display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: flex-start; }
+.decide { display: flex; gap: 8px; }
+.decide button { padding: 8px 18px; font-weight: 600; }
+button[data-label][aria-pressed=true] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+section { margin-top: 28px; }
+.why { list-style: none; padding: 0; margin-top: 8px; max-width: 80ch; }
+.why li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 12px; padding: 5px 0;
+  border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.why b { text-align: right; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th { text-align: left; font-weight: 600; color: var(--mute); }
+th, td { padding: 7px 14px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+td.nw, th { white-space: nowrap; font-variant-numeric: tabular-nums; }
+td small { display: block; color: var(--mute); font-size: 13px; }
+td .pair { display: flex; gap: 4px; }
+td button { padding: 2px 8px; font-size: 13px; }
+#toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--ink); color: var(--bg);
+  padding: 8px 8px 8px 16px; border-radius: 8px; display: flex; gap: 12px; align-items: center; max-width: calc(100vw - 24px); }
+#toast button { background: none; border-color: currentColor; padding: 3px 10px; }
+#toast span { padding: 3px 8px 3px 0; }
+@media (max-width: 860px) {
+  header, .summary { padding-left: 16px; padding-right: 16px; }
+  main { grid-template-columns: minmax(0, 1fr); }
+  nav { height: 300px; min-height: 0; position: static; border-right: 0; border-bottom: 1px solid var(--line); }
+  #detail { padding: 20px 16px 80px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Drop review</h1><p class="mute" id="when"></p></div>
+  <div class="actions">
+    <button id="reload">Reload orders</button>
+    <a class="btn" href="/decisions.csv" download>Export decisions</a>
+  </div>
+</header>
+<div class="summary" id="summary"><p>Loading the drop…</p></div>
+<main hidden>
+  <nav aria-label="Order groups">
+    <div class="tabs" id="tabs"></div>
+    <ul id="list"></ul>
+  </nav>
+  <div id="detail" tabindex="-1"></div>
+</main>
+<div id="toast" role="status" hidden></div>
+<script nonce="__NONCE__">
+"use strict";
+// Names, emails and addresses are typed by strangers: only ever add them as text nodes.
+const $ = id => document.getElementById(id);
+function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "on") n.addEventListener("click", v);
+    else if (v !== undefined && v !== null) n.setAttribute(k, v);
+  }
+  n.append(...kids.filter(k => k !== null && k !== undefined));
+  return n;
+}
+const num = n => n.toLocaleString("en-US");
+const count = (n, one, many = one + "s") => `${num(n)} ${n === 1 ? one : many}`;
+const TABS = [["hold", "Hold"], ["review", "Review"], ["spot", "Spot check"]];
+const SAID = { hold: "Held", approve: "Approved", mixed: "Mixed", part: "Partly done" };
+const ADVICE = { hold: "devguard suggests holding", review: "devguard suggests a closer look", allow: "devguard would allow" };
+let R, labels = {}, tab = "hold", picked = {};
+
+const groupsIn = t => t === "spot" ? R.spot : R.groups.filter(g => g.decision === t);
+function status(g) {
+  const s = new Set(g.orders.map(o => labels[o.id] || ""));
+  if (s.size === 1) return [...s][0];
+  return s.has("") ? "part" : "mixed";
+}
+const current = () => { const gs = groupsIn(tab); return gs.find(g => g.id === picked[tab]) || gs[0]; };
+
+function summary() {
+  const box = $("summary"), share = R.units ? Math.round(100 * R.hold.units / R.units) : 0;
+  const lines = [el("p", {}, R.hold.orders
+    ? `${count(R.hold.orders, "order")} in ${count(R.hold.groups, "group")} look like resellers or bots, out of ${num(R.orders)}. ` +
+      `They bought ${count(R.hold.units, "unit")}, ${share < 1 ? "under 1" : share}% of the drop.`
+    : `No group of orders scored high enough to hold, out of ${count(R.orders, "order")}.`)];
+  const done = R.groups.filter(g => ["hold", "approve", "mixed"].includes(status(g)));
+  // Agreement is judged only on what devguard said to hold
+  const judged = groupsIn("hold").flatMap(g => g.orders).filter(o => labels[o.id]);
+  const agreed = judged.filter(o => labels[o.id] === "hold").length;
+  lines.push(el("p", {}, `You've decided ${num(done.length)} of ${count(R.groups.length, "flagged group")}.` +
+    (judged.length ? ` You agreed with ${num(agreed)} of the ${count(judged.length, "suggested hold")} you checked (${Math.round(100 * agreed / judged.length)}%).` : "")));
+  for (const n of R.notes) lines.push(el("p", { class: "note" }, n));
+  lines.push(el("p", { class: "note" }, "Decisions are saved on this computer. Nothing is sent to Shopify, so hold or release the orders there yourself."));
+  box.replaceChildren(...lines);
+}
+
+function renderList() {
+  $("tabs").replaceChildren(...TABS.map(([k, name]) =>
+    el("button", { "aria-pressed": k === tab, on: () => { tab = k; render(); $("list").scrollTop = 0; $("tabs").querySelector("[aria-pressed=true]").focus(); } },
+      `${name} ${groupsIn(k).length}`)));
+  const cur = current();
+  const items = groupsIn(tab).map(g => {
+    const st = status(g);
+    return el("li", {}, el("button", { "aria-current": g === cur, "data-id": g.id, on: () => { picked[tab] = g.id; render(); showDetail(); } },
+      el("span", { class: "t" }, g.title),
+      st ? el("span", { class: "chip " + (st === "hold" || st === "approve" ? st : "review") }, SAID[st]) : el("span"),
+      el("span", { class: "s" }, `${count(g.orders.length, "order")}, ${count(g.units, "unit")}, score ${g.score}`)));
+  });
+  $("list").replaceChildren(...(items.length ? items : [el("li", { class: "empty" }, "No groups here for this drop.")]));
+}
+function showDetail() {
+  if (matchMedia("(max-width: 860px)").matches) $("detail").scrollIntoView();
+}
+
+function after(s) {
+  if (s === null || s === undefined) return "";
+  if (s < 60) return `${s.toFixed(1)} s after release`;
+  if (s < 3600) return `${Math.floor(s / 60)} min after release`;
+  return `${(s / 3600).toFixed(1)} h after release`;
+}
+const clock = t => t ? new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" }) : "";
+
+function renderDetail() {
+  const g = current(), d = $("detail");
+  if (!g) { d.replaceChildren(el("p", { class: "mute" }, "Nothing to decide in this list.")); return; }
+  const st = status(g), ids = g.orders.map(o => o.id);
+  const choose = (label, name) => el("button", { "data-label": label, "aria-pressed": st === label,
+    on: () => decide(ids, st === label ? null : label, g) }, name);
+  const raw = g.reasons.reduce((a, r) => a + r.points, 0);
+  const hasNet = g.orders.some(o => o.ip);
+  const cols = ["Order", "Customer", "Ships to", "Items", ...(hasNet ? ["Network"] : []), "Your decision"];
+  const row = o => el("tr", {},
+    el("td", { class: "nw" }, o.number, el("small", {}, clock(o.created_at)), el("small", {}, after(o.after))),
+    el("td", {}, o.name || "No name", el("small", {}, o.email)),
+    el("td", {}, o.address), el("td", {}, o.items),
+    hasNet ? el("td", {}, o.ip, el("small", {}, o.network)) : null,
+    el("td", {}, el("div", { class: "pair" }, ...[["hold", "Hold"], ["approve", "Approve"]].map(([l, name]) =>
+      el("button", { "data-label": l, "data-order": o.id, "aria-pressed": labels[o.id] === l, "aria-label": `${name} order ${o.number}`,
+        on: () => decide([o.id], labels[o.id] === l ? null : l) }, name)))));
+  d.replaceChildren(
+    el("div", { class: "head" },
+      el("div", {}, el("h2", {}, g.title),
+        el("p", { class: "mute" }, `${ADVICE[g.decision]}: score ${g.score} of 100, ${count(g.orders.length, "order")}, ${count(g.units, "unit")}`)),
+      el("div", { class: "decide" }, choose("hold", g.orders.length > 1 ? "Hold all" : "Hold"),
+        choose("approve", g.orders.length > 1 ? "Approve all" : "Approve"))),
+    el("section", {}, el("h3", {}, "Why"),
+      g.reasons.length ? el("ul", { class: "why" }, ...g.reasons.map(r => el("li", {}, el("b", {}, r.points ? `+${r.points}` : "0"), el("span", {}, r.text))))
+        : el("p", { class: "mute" }, "Nothing suspicious found. Check a few of these to see what devguard misses."),
+      raw > 100 ? el("p", { class: "note" }, `The points add up to ${raw}. Scores stop at 100.`) : null),
+    el("section", {}, el("h3", {}, "Orders"),
+      el("div", { class: "scroll" }, el("table", {},
+        el("thead", {}, el("tr", {}, ...cols.map(c => el("th", { scope: "col" }, c)))),
+        el("tbody", {}, ...g.orders.map(row))))));
+}
+function render() {
+  // Rebuilding drops keyboard focus: put it back on the same control.
+  const f = document.activeElement, within = f && f.closest("#detail, #list");
+  const key = within && ["data-id", "data-order", "data-label"].filter(a => f.hasAttribute(a))
+    .map(a => `[${a}="${CSS.escape(f.getAttribute(a))}"]`).join("");
+  const only = key && !f.hasAttribute("data-order") && f.hasAttribute("data-label") ? ":not([data-order])" : "";
+  summary(); renderList(); renderDetail();
+  if (key) { const n = $(within.id).querySelector(key + only); if (n) n.focus({ preventScroll: true }); }
+}
+
+let timer;
+function toast(text, undo) {
+  clearTimeout(timer);
+  const t = $("toast");
+  t.replaceChildren(el("span", {}, text), ...(undo ? [el("button", { on: undo }, "Undo")] : []));
+  t.hidden = false;
+  timer = setTimeout(() => { t.hidden = true; }, 7000);
+}
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error);
+  return data;
+}
+const failed = (what, e) => toast(`${what}: ${e instanceof TypeError ? "devguard isn't running. Start it again in the terminal" : e.message}.`);
+
+async function decide(ids, label, group) {
+  const before = new Map();   // old label -> ids, so Undo restores a mixed group exactly
+  for (const i of ids) { const l = labels[i] || null; before.set(l, [...(before.get(l) || []), i]); }
+  try { labels = (await post("/api/decide", { order_ids: ids, label })).labels; }
+  catch (e) { return failed("Decision not saved", e); }
+  const from = tab;
+  if (group && label) {       // move on to the next group still waiting
+    const gs = groupsIn(tab), at = gs.indexOf(group);
+    const next = [...gs.slice(at + 1), ...gs.slice(0, at)].find(g => !status(g));
+    picked[tab] = (next || group).id;
+  }
+  render();
+  const row = $("list").querySelector("[aria-current=true]");
+  if (group && row) row.scrollIntoView({ block: "nearest" });
+  const what = label === "hold" ? "held" : label === "approve" ? "approved" : "cleared";
+  toast(`${count(ids.length, "order")} ${what}`, async () => {
+    try { for (const [l, some] of before) labels = (await post("/api/decide", { order_ids: some, label: l })).labels; }
+    catch (e) { return failed("Undo failed", e); }
+    if (group) { tab = from; picked[tab] = group.id; }
+    $("toast").hidden = true;
+    render();
+  });
+}
+function show(data) {
+  R = data; labels = data.labels;
+  $("when").textContent = (R.go_live ? `Released ${clock(R.go_live)}, ` : "") + `from ${R.source}`;
+  document.querySelector("main").hidden = false;
+  render();
+  document.documentElement.style.setProperty("--top", "0px");
+}
+$("reload").addEventListener("click", async () => {
+  $("reload").disabled = true;
+  try { show(await post("/api/reload", {})); toast(`Loaded ${count(R.orders, "order")}`); }
+  catch (e) { failed("Couldn't reload", e); }
+  $("reload").disabled = false;
+});
+fetch("/api/report").then(r => r.json()).then(show)
+  .catch(() => { $("summary").replaceChildren(el("p", {}, "Couldn't load the drop. Check that devguard is still running in the terminal, then refresh.")); });
+</script>
+</body>
+</html>

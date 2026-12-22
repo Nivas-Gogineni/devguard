@@ -98,6 +98,7 @@ class Behavior:
     account_batch: str | None = None   # 10-minute slot the (not new) account was created in
     cart_permalink: bool = False       # checkout opened straight from /cart/<variant>:<qty>
     ship_country: str | None = None
+    history_known: bool = True         # False when the source has no account data (CSV export)
 
 
 def subnet_of(ip: str | None) -> str | None:
@@ -126,6 +127,7 @@ def extract(order: dict, created_at: datetime | None, asn_db: AsnDB | None = Non
     b = Behavior(ip=cd.get("browser_ip") or order.get("browser_ip"), user_agent=ua,
                  automation_ua=bool(cd) and bool(AUTOMATION_UA.search(ua)))
     b.subnet = subnet_of(b.ip)
+    b.history_known = not order.get("_no_history")
     if asn_db:
         b.asn = asn_db.lookup(b.ip)
     if cust.get("id"):

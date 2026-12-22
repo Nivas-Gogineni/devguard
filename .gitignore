@@ -2,6 +2,8 @@
 *.db
 *.db-shm
 *.db-wal
+# order exports hold customers' names and addresses
+*.csv
 # secrets
 .env
 # Python
