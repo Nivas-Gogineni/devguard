@@ -32,6 +32,12 @@ HOSTING_NAME = re.compile(
     r"cdn77|hostinger|hostwinds|scaleway|ionos|colocrossing|psychz|quadranet|servers\.com|"
     r"zenlayer|data ?cent(er|re)|hosting|\bvps\b",
     re.I)
+# Consumer VPN providers. Lots of privacy-minded real shoppers use these too, so a VPN
+# alone is a small signal; it matters when one provider is crowded at release.
+VPN_NAME = re.compile(
+    r"\bvpn\b|mullvad|nordvpn|tefincom|surfshark|expressvpn|express vpn|"
+    r"private internet access|windscribe|ipvanish|cyberghost|proton ?ag|hide\.?me",
+    re.I)
 # Never call these hosting: iCloud Private Relay, Cloudflare WARP and similar privacy
 # relays send ordinary iPhone/Safari shoppers out through them.
 RELAY_NAME = re.compile(r"akamai|cloudflare|fastly|apple", re.I)
@@ -42,13 +48,14 @@ class AsnInfo:
     asn: int
     name: str
     country: str
-    kind: str | None  # "hosting" | "proxy" | "relay" | None
+    kind: str | None  # "hosting" | "proxy" | "vpn" | "relay" | None
 
 
 class AsnDB:
-    def __init__(self, path: str, hosting_asns=(), proxy_asns=()):
+    def __init__(self, path: str, hosting_asns=(), proxy_asns=(), vpn_asns=()):
         self.hosting_asns = {int(a) for a in hosting_asns}
         self.proxy_asns = {int(a) for a in proxy_asns}
+        self.vpn_asns = {int(a) for a in vpn_asns}
         # separate tables per IP version so integer ranges never mix
         self._starts = {4: [], 6: []}
         self._rows = {4: [], 6: []}
@@ -94,10 +101,14 @@ class AsnDB:
     def _kind(self, asn: int, name: str) -> str | None:
         if asn in self.proxy_asns:
             return "proxy"
+        if asn in self.vpn_asns:
+            return "vpn"
         if asn in self.hosting_asns:
             return "hosting"
         if RELAY_NAME.search(name):
             return "relay"  # shared by many real shoppers: never a signal, never linked
+        if VPN_NAME.search(name):
+            return "vpn"
         if HOSTING_NAME.search(name):
             return "hosting"
         return None
@@ -106,8 +117,9 @@ class AsnDB:
 _CACHE: dict[tuple, AsnDB] = {}
 
 
-def load(path: str, hosting_asns=(), proxy_asns=()) -> AsnDB:
-    key = (path, tuple(sorted(hosting_asns)), tuple(sorted(proxy_asns)))
+def load(path: str, hosting_asns=(), proxy_asns=(), vpn_asns=()) -> AsnDB:
+    key = (path, tuple(sorted(hosting_asns)), tuple(sorted(proxy_asns)),
+           tuple(sorted(vpn_asns)))
     if key not in _CACHE:
-        _CACHE[key] = AsnDB(path, hosting_asns, proxy_asns)
+        _CACHE[key] = AsnDB(path, hosting_asns, proxy_asns, vpn_asns)
     return _CACHE[key]

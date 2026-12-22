@@ -46,7 +46,7 @@ from . import synth
 
 OUT_DIR = "data/replay"
 BASE = dict(legit=3000, households=150, buildings=60, resellers=15, rings=5, campuses=3)
-SCALE = {"small": 0.2, "full": 1, "large": 5, "xl": 25}  # ~0.9k, ~4.5k, ~22k, ~110k orders
+SCALE = {"small": 0.2, "full": 1, "large": 5, "xl": 25}  # ~1.4k, ~5.8k, ~29k, ~146k orders
 
 
 def size_args(size: str, scale: float | None = None) -> dict:
@@ -56,6 +56,8 @@ def size_args(size: str, scale: float | None = None) -> dict:
     # More shoppers need more distinct fake inboxes, or unrelated fake people start
     # sharing one (a generator artifact, not something real stores see at this rate).
     args["email_space"] = 999 * max(1, round(k))
+    # A day of ordinary orders before the drop, as a live store's 48h window would hold.
+    args["background"] = round(1500 * k)
     return args
 
 

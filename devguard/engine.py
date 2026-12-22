@@ -7,11 +7,12 @@ at 20k orders and would blow Shopify's 5 s webhook timeout well before a big dro
 * Identity links (email, phone, address, catch-all domain) only ever grow as orders are
   added. They go into union-find `ident`, and each new order is compared only with the
   orders that share one of its keys.
-* Final groups live in a second union-find, `full` = identity links + proxy-burst links.
-  Proxy-burst links are not monotonic: a /24 that looked like a bot burst early can stop
-  looking like one once ordinary buyers from it arrive. When a subnet turns hot its
-  burst orders are linked in `full`; when one cools off (rare), `full` is rebuilt from
-  `ident` plus the subnets that are still hot.
+* Final groups live in a second union-find, `full` = identity links + burst links
+  (proxy subnet, browser fingerprint, account-creation batch). Burst links are not
+  monotonic: a /24 that looked like a bot burst early can stop looking like one once
+  ordinary buyers from it arrive. When a key turns hot its burst orders are linked in
+  `full`; when one cools off (rare), `full` is rebuilt from `ident` plus the keys that
+  are still hot.
 
 `add()` returns ids whose group or group facts may have changed, so the caller re-scores
 only those groups. `clusters()` returns every group and equals `cluster_orders()` on the
@@ -26,7 +27,11 @@ from collections import defaultdict
 from .cluster import (BURST_SECONDS, CATCHALL_MIN_LOCALS, Cluster, Prepared, prepare,
                       same_address)
 from .normalize import FREEMAIL
-from .signals import BURST_ASN_SHARE, HOT_SUBNET_MIN, DropConfig
+from .signals import BURST_ASN_SHARE, HOT_SUBNET_MIN, DropConfig, release_lift
+
+# Keys whose "crowded at release, quiet otherwise" status links orders, and the reason
+# each link is reported under. ("a", asn) is counted too but only scored, never linked.
+LINK_KINDS = {"s": "proxy-burst", "d": "device-burst", "b": "account-batch"}
 
 
 class _UF:
@@ -88,7 +93,8 @@ class Engine:
         self.net_burst: dict[tuple, set[str]] = defaultdict(set)
         self.net_orders: dict[tuple, list[str]] = defaultdict(list)
         self.hot: set[tuple] = set()
-        self.subnet_burst: dict[str, list[str]] = defaultdict(list)  # subnet -> in-burst ids
+        self.lifted: set[int] = set()                                # ASNs over-represented
+        self.key_burst: dict[tuple, list[str]] = defaultdict(list)   # link key -> in-burst ids
         self.burst_ids: set[str] = set()
         self.rebuilds = 0
 
@@ -111,16 +117,16 @@ class Engine:
             return False
         return len(burst) / len(self.net_total[net]) >= BURST_ASN_SHARE
 
-    def _link_subnet(self, uf: _UF, subnet: str) -> None:
-        ids = self.subnet_burst[subnet]
+    def _link_key(self, uf: _UF, key: tuple) -> None:
+        ids = self.key_burst[key]
         for i in ids[1:]:
-            uf.union(ids[0], i, "proxy-burst")
+            uf.union(ids[0], i, LINK_KINDS[key[0]])
 
     def _rebuild_full(self) -> None:
         self.full = self.ident.copy()
-        for kind, net in self.hot:
-            if kind == "s":
-                self._link_subnet(self.full, net)
+        for key in self.hot:
+            if key[0] in LINK_KINDS:
+                self._link_key(self.full, key)
         self.rebuilds += 1
 
     # ---------- public API ----------
@@ -161,42 +167,54 @@ class Engine:
 
         b = p.behavior
         in_burst = p.secs_after_release is not None and p.secs_after_release <= BURST_SECONDS
+        relay = bool(b.asn and b.asn.kind == "relay")
+        # keys that can link (a relay order is linked too if its subnet is hot, as in
+        # cluster_orders) and keys whose buyer counts decide hot / lifted
+        link_keys, count_keys = [], []
+        if b.subnet is not None:
+            link_keys.append(("s", b.subnet))
+            if not relay:
+                count_keys.append(("s", b.subnet))
+        if b.asn and not relay:
+            count_keys.append(("a", b.asn.asn))
+        for k, v in (("d", b.device), ("b", b.account_batch)):
+            if v is not None:
+                link_keys.append((k, v))
+                count_keys.append((k, v))
         if in_burst:
             self.burst_ids.add(oid)
-            if b.subnet is not None:
-                self.subnet_burst[b.subnet].append(oid)
-        relay = bool(b.asn and b.asn.kind == "relay")
-        nets = []
-        if not relay and b.subnet is not None:
-            nets.append(("s", b.subnet))
-        if not relay and b.asn:
-            nets.append(("a", b.asn.asn))
-        cooled = False
-        for net in nets:
+            for key in link_keys:
+                self.key_burst[key].append(oid)
+        cooled, flipped_on = False, set()
+        for net in count_keys:
             was = net in self.hot
             self.net_total[net].add(p.buyer_key)
             if in_burst:
                 self.net_burst[net].add(p.buyer_key)
             self.net_orders[net].append(oid)
             now = self._is_hot(net)
-            if now != was:  # every group with an order on this network changes
+            if now != was:  # every group with an order on this key changes
                 touched.update(self.net_orders[net])
                 if now:
                     self.hot.add(net)
-                    if net[0] == "s":
-                        self._link_subnet(self.full, net[1])
+                    if net[0] in LINK_KINDS:
+                        self._link_key(self.full, net)
+                        flipped_on.add(net)
                 else:
                     self.hot.discard(net)
-                    cooled = cooled or net[0] == "s"
-            elif now and net[0] == "s" and in_burst:  # one more order in a hot subnet
-                first = self.subnet_burst[net[1]][0]
-                if first != oid:
-                    self.full.union(first, oid, "proxy-burst")
-        # a relay order inside a hot subnet's burst is linked too (as cluster_orders does)
-        if relay and in_burst and ("s", b.subnet) in self.hot:
-            first = self.subnet_burst[b.subnet][0]
-            if first != oid:
-                self.full.union(first, oid, "proxy-burst")
+                    cooled = cooled or net[0] in LINK_KINDS
+            if net[0] == "a":
+                lifted = release_lift(len(self.net_burst.get(net, ())),
+                                      len(self.net_total[net]), self.cfg.expected_burst_share)
+                if lifted != (net[1] in self.lifted):
+                    touched.update(self.net_orders[net])
+                    (self.lifted.add if lifted else self.lifted.discard)(net[1])
+        if in_burst:  # one more order on a key that was already hot
+            for key in link_keys:
+                if key in self.hot and key not in flipped_on:
+                    first = self.key_burst[key][0]
+                    if first != oid:
+                        self.full.union(first, oid, LINK_KINDS[key[0]])
         if cooled:
             self._rebuild_full()
         return touched
@@ -210,6 +228,12 @@ class Engine:
                         if p.behavior.asn and ("a", p.behavior.asn.asn) in hot}
         c.catchall_domains = {p.email.domain for p in ps
                               if p.email and p.email.domain in self.catchall}
+        c.hot_devices = {p.behavior.device for p in ps if ("d", p.behavior.device) in hot}
+        c.account_batches = {p.behavior.account_batch for p in ps
+                             if ("b", p.behavior.account_batch) in hot}
+        c.lifted_asns = {p.behavior.asn.asn for p in ps
+                         if p.id in self.burst_ids and p.behavior.asn
+                         and p.behavior.asn.asn in self.lifted}
         return c
 
     def clusters_of(self, ids) -> list[Cluster]:

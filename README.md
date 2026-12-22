@@ -19,7 +19,7 @@ devguard/
   asn.py         offline IP -> network (ASN) lookup: datacenter, privacy-relay and proxy networks
   normalize.py   email (gmail dots, +tags), phone, name, address parsing (jig prefix, suffix, unit)
   cluster.py     blocking + fuzzy address match + union-find -> clusters with link reasons
-  engine.py      the same clustering, incremental: ~0.06 ms per new order at 100k orders
+  engine.py      the same clustering, incremental: ~0.07 ms per new order at 146k orders
   score.py       rule-based, explainable cluster risk score -> allow / review / hold
   synth.py       labeled synthetic drop: shoppers, families, neighbours, resellers, bot tactics
   evaluate.py    precision/recall vs. labels, next to a naive exact-match baseline
@@ -57,10 +57,21 @@ identities. Hence the behavioral signals.
 | Creator/promo "discount groups" | Same code across linked orders | `+10` shared discount code |
 | Per-size monitors, locked size range | Whole ring buys one variant | `+10` one-variant targeting |
 | Guest mode; generated accounts | No customer record, or a brand-new one | Part of the instant-checkout signal |
+| Consumer VPN to mask the IP | IP on a VPN provider's network, often registered abroad | `+15` VPN network (name match or your `vpn_asns`); `+10` IP registered in another country than the shipping address |
+| VPN / proxy provider shared with real users | A network with normal traffic all day whose buyers still crowd the release | `+15` **over-represented at release**: ≥4 release buyers and ≥4× the normal release share (`expected_burst_share`, default 10%). Only counted against orders that came in the release burst themselves |
+| Rotating residential proxies, one bot profile | A new home IP per task, same user agent + window size + language | **Device-burst link**: a browser fingerprint shared by ≥4 buyers at release and ≥80% of its buyers there links them; `+20` |
+| Account farms (accounts made by script, then aged) | Old accounts created minutes apart | **Account-batch link**: ≥4 release buyers whose accounts were made in the same 10-minute slot (accounts older than 72h); `+20` |
+| Direct cart links (skip the product page, ATC by variant ID) | `landing_site` is `/cart/<variant>:<qty>` | `+10` when at least half of a group's checkouts started there |
+| Antidetect browsers, CAPTCHA solvers, queue bypass | Nothing in the order (fingerprints are randomized, the CAPTCHA was solved) | Storefront only (below) |
 
 Drop details go in a small JSON file (`--drop` or `DEVGUARD_DROP` for the webhook): go-live
-time, restock times, limited variant IDs, virtual-card BINs from your payment processor, and
-the per-customer limit. Without it, the timing and BIN signals are off.
+time, restock times, limited variant IDs, virtual-card BINs from your payment processor, the
+per-customer limit, and optionally `vpn_asns` / `proxy_asns` / `hosting_asns` and
+`expected_burst_share`. Without it, the timing and BIN signals are off.
+
+The fingerprint and landing-page signals read `client_details.browser_width`,
+`browser_height` and `accept_language` and the order's `landing_site`. If your API version's
+payload doesn't carry them, those signals simply stay off.
 
 Some tactics can only be stopped on the storefront, not after checkout, so they're outside
 devguard: hide drop products and their variant IDs until release (defeats pre-armed tasks),
@@ -112,29 +123,29 @@ it yourself, then add to the drop config:
 
 ## Results on synthetic data (seed 7)
 
-3,824 orders: 3,000 regular shoppers (3% on iCloud Private Relay, 1% on a datacenter VPN),
+3,824 orders: 3,000 regular shoppers (3% on iCloud Private Relay, 1% on a consumer VPN),
 150 two-person households, 60 apartment buildings, 3 university networks, 15 identity-jigging
 resellers, and 5 fresh-identity rings (75% ISP proxies or datacenter proxies, the rest
-random residential IPs).
+random residential IPs; 60% of bot operators reuse one or two browser profiles, the rest
+randomize them).
 
 | method | flagged | precision | recall |
 |---|---|---|---|
 | naive exact-match dedupe | 209 | 0.28 | 0.18 |
 | devguard, no drop config | 226 | 1.00 | 0.72 |
-| devguard, drop config, no ASN table | 289 | 0.997 | 0.91 |
-| devguard, drop config + ASN table: hold | 296 | 0.997 | 0.93 |
-| devguard, drop config + ASN table: hold + review | 321 | 0.95 | 0.97 |
+| devguard, drop config, no ASN table | 306 | 0.997 | 0.97 |
+| devguard, drop config + ASN table: hold | 310 | 0.997 | 0.98 |
+| devguard, drop config + ASN table: hold + review | 335 | 0.94 | 0.99 |
 
-By actor (full setup): all 227 reseller orders held; fresh-identity rings 68 held, 11 review,
-10 missed (orders sent through random residential proxies). One real shopper held: a
-synthetic email collision with a ring order. 14 household orders sent to review. Over seeds
-1–5 and 7, hold precision is 0.997–1.00 and recall 0.90–0.95.
+By actor (full setup): all 227 reseller orders held; fresh-identity rings 82 held, 5 review,
+2 missed. One real shopper held: a synthetic email collision with a ring order. 18 household
+orders sent to review. Over seeds 1–5 and 7, hold precision is 0.997–1.00 and recall
+0.95–0.997. (Before the browser-fingerprint link, ring recall was 0.93: rings on random
+residential IPs had nothing linking their orders.)
 
-The ASN table adds only 0–2 points of recall here. The burst-concentration test (a block or
-network that is busy at release and quiet the rest of the drop) does most of the work, and it
-is also what stops VPN exits, campus networks and Private Relay from being linked. Before
-that test, Private Relay users caused 14 false holds in seed 7. On real traffic the hosting
-and `proxy_asns` signals may matter more, since real bots use real datacenter providers.
+The burst-concentration test (a block, network, browser profile or account batch that is
+busy at release and quiet the rest of the drop) does most of the work, and it is also what
+stops VPN exits, campus networks, Private Relay and popular phones from being linked.
 
 **Don't oversell this.** The generator and the detector were written by the same person, so
 the detector knows every trick the generator uses. These numbers show the pipeline works,
@@ -178,8 +189,8 @@ incremental engine the webhook uses, one at a time in time order, so you see wha
 decided when each order arrived, what it ended up as, and how long each order took.
 
 ```bash
-python3 -m devguard.replay prepare --size xl     # small ~0.9k, full ~4.5k, large ~22k, xl ~110k
-python3 -m devguard.replay run                   # in-process, no server: xl takes ~10 s
+python3 -m devguard.replay prepare --size xl     # small ~1.4k, full ~5.8k, large ~29k, xl ~146k
+python3 -m devguard.replay run                   # in-process, no server: xl takes ~40 s
 
 # or through the real webhook over HTTP (no SHOPIFY_ADMIN_TOKEN: these orders aren't in Shopify)
 DEVGUARD_DROP=data/replay/drop.json DEVGUARD_DB=data/replay/orders.db \
@@ -196,61 +207,84 @@ does, and keeps several requests in flight to mimic the burst after a release.
 
 Every size includes rings built from the tactics on the bot vendor pages, one evasion
 flag at a time (`synth.TACTICS`). These are order records, not a bot: nothing here
-loads a storefront or checks out, so it can't be pointed at anyone's store.
+loads a storefront or checks out, so it can't be pointed at anyone's store. Every size
+also includes a day of ordinary orders before the drop, as a live store's 48h window would.
+Without them every common phone looks "busy only at release" in the first seconds.
 
 | profile | what the ring does |
 |---|---|
 | `naive` | datacenter proxies, headless/request-mode checkout, instant, virtual cards, guest |
 | `ispproxy` | ISP proxy blocks, instant tasks (same as the default `ring` actors) |
-| `farm` | as `ispproxy`, but aged / warmed-up accounts instead of guest checkout |
+| `farm` | farm accounts: made by a script minutes apart, aged for months |
 | `resi` | a fresh residential IP per task, so no /24 or network looks crowded |
+| `vpn` | a consumer VPN whose exits (home and abroad) real shoppers use all day |
 | `stagger` | task delays spread checkouts 2.5–25 min past the release |
 | `clean` | distinct normal cards, a real browser, no creator code, sizes spread out |
-| `stealth` | all of the above at once |
+| `antidetect` | residential IPs + an antidetect browser that randomizes the fingerprint |
+| `stealth` | all of the above at once, and lands on the product page |
 | `stealthjig` | `stealth`, but every order ships to one jigged warehouse address |
 
-### Results, xl (seed 7: 106,616 orders, 18,987 bot)
+### Results, xl (seed 7: 146,227 orders, 21,098 bot)
 
 | | flagged | precision | recall |
 |---|---|---|---|
-| at arrival: hold | 14,844 | 0.991 | 0.774 |
-| at arrival: hold + review | 18,804 | 0.902 | 0.893 |
-| eventually: hold | 14,928 | 0.998 | 0.785 |
-| eventually: hold + review | 16,921 | 0.973 | 0.867 |
+| at arrival: hold | 16,269 | 0.998 | 0.770 |
+| at arrival: hold + review | 19,509 | 0.977 | 0.904 |
+| eventually: hold | 17,159 | 0.997 | 0.811 |
+| eventually: hold + review | 19,943 | 0.962 | 0.909 |
 
-32 honest orders held out of 87,629. In-process: 11,500 orders/s, median 0.06 ms per
-order, worst 426 ms (when a busy network flips in or out of "proxy burst" and every
-group on it is re-scored). Over HTTP at `large` (21,158 orders, 8 in flight): 1,700
-orders/s, median 3.8 ms round trip, and the final verdicts equal the in-process run.
+57 honest orders held out of 125,129. In-process: 3,800 orders/s, median 0.07 ms per
+order, worst 0.8 s (a busy key flipping in or out of "crowded at release" re-scores every
+group on it). Over HTTP at `large` (29,258 orders, 8 in flight): 2,400 orders/s, median
+2.8 ms round trip.
 
 | actor | orders | held | review | allowed |
 |---|---|---|---|---|
 | naive | 1,205 | 1,205 | 0 | 0 |
-| ispproxy | 1,295 | 1,290 | 4 | 1 |
-| farm | 1,178 | 1,163 | 12 | 3 |
-| clean | 1,228 | 1,210 | 14 | 4 |
-| reseller | 6,271 | 6,269 | 2 | 0 |
-| stealthjig | 1,287 | 1,287 | 0 | 0 |
-| ring | 3,014 | 2,242 | 401 | 371 |
-| stagger | 1,123 | 122 | 618 | 383 |
-| resi | 1,171 | 107 | 524 | 540 |
-| stealth | 1,215 | 1 | 0 | 1,214 |
-| legit | 75,000 | 8 | 32 | 74,960 |
-| house | 7,500 | 20 | 382 | 7,098 |
+| ispproxy | 1,295 | 1,292 | 3 | 0 |
+| farm | 1,143 | 1,143 | 0 | 0 |
+| clean | 1,098 | 1,090 | 6 | 2 |
+| reseller | 6,271 | 6,271 | 0 | 0 |
+| stealthjig | 1,035 | 1,035 | 0 | 0 |
+| vpn | 1,297 | 1,204 | 89 | 4 |
+| ring | 3,014 | 2,721 | 223 | 70 |
+| resi | 1,165 | 702 | 323 | 140 |
+| stagger | 1,165 | 313 | 592 | 260 |
+| antidetect | 1,304 | 125 | 848 | 331 |
+| stealth | 1,106 | 1 | 0 | 1,105 |
+| legit | 75,000 | 19 | 115 | 74,866 |
+| house | 7,500 | 24 | 568 | 6,908 |
+| regular (pre-drop) | 37,500 | 8 | 9 | 37,483 |
+
+What the VPN / fingerprint / account-batch / cart-link signals added (`large`, same
+orders scored with them switched off and on):
+
+| actor | held before | held after | review after |
+|---|---|---|---|
+| vpn | 0% | 92% | 8% |
+| resi | 6% | 43% | 38% |
+| antidetect | 11% | 12% | 63% |
+| ring | 79% | 95% | 4% |
+| legit | 0.0% | 0.1% | 0.2% |
 
 What this says:
 
-- **One evasion isn't enough** against stacked signals: aged accounts, clean cards and
-  real browsers each remove one signal, and the rest still add up to a hold.
-- **Timing and proxy shape are the load-bearing signals for identity-less rings.**
-  Staggered tasks or rotating residential IPs drop most of them to review or allow.
+- **One evasion isn't enough** against stacked signals: aged accounts, clean cards, real
+  browsers or a VPN each remove one signal, and the rest still add up.
+- **A VPN hides the IP, not the crowd.** Bots that share a VPN provider with real users
+  still make that provider unusually busy at release, and only release-time orders on it
+  are counted against.
+- **Rotating IPs don't help if the browser profile repeats.** An antidetect browser that
+  randomizes the profile does help: those rings fall back to timing and card signals and
+  mostly land in review.
 - **A careful operator with distinct real identities is invisible after checkout**
   (`stealth`). Only storefront measures reach them: hidden drop products and variant
   IDs, randomized release, Shopify's bot protection, account-gated early access, and
   per-customer limits on real account history. Shipping to one place still gives them
-  away (`stealthjig`), which is the case devguard was built for.
-- At scale the generator needed a wider space of fake email addresses; with the
-  original one, unrelated fake people started sharing an inbox and got linked.
+  away (`stealthjig`).
+- Two simulator bugs were found by scaling up and fixed: fake inboxes collided at 100k
+  shoppers, and fake accounts were "created" at the same time of day as the order, which
+  made unrelated accounts look like one batch.
 
 ## The sweep: verdicts that change after the fact
 

@@ -379,5 +379,80 @@ class EngineMatchesBatch(unittest.TestCase):
         self.assertEqual(len(eng), 1)
 
 
+class EvasionSignals(unittest.TestCase):
+    """VPN masking, one bot profile on rotating IPs, account farms, cart permalinks."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        rows = ["10.0.0.0\t10.255.255.255\t64600\tUS\tPacific Broadband",
+                "20.0.0.0\t20.0.255.255\t65400\tNL\tShieldline VPN Ltd"]
+        path = os.path.join(self.tmp.name, "asn.tsv")
+        open(path, "w").write("\n".join(rows) + "\n")
+        drop = {"go_live": GO.isoformat(), "asn_db": "asn.tsv"}
+        import json
+        json.dump(drop, open(os.path.join(self.tmp.name, "drop.json"), "w"))
+        self.cfg = DropConfig.load(os.path.join(self.tmp.name, "drop.json"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def order(self, i, secs, ip, w=1287, h=733, created=None, landing="/", ship="US"):
+        o = {"id": i, "created_at": (GO + timedelta(seconds=secs)).isoformat(),
+             "email": f"buyer{i}@gmail.com", "landing_site": landing,
+             "client_details": {"browser_ip": ip, "user_agent": "Mozilla/5.0 Chrome/131",
+                                "browser_width": w, "browser_height": h,
+                                "accept_language": "en-US"},
+             "shipping_address": {"first_name": f"N{i}", "last_name": "X",
+                                  "address1": f"{100 + i} Oak St", "zip": f"9{i:04d}",
+                                  "country_code": ship},
+             "line_items": [{"variant_id": 1, "quantity": 1}]}
+        if created:
+            o["customer"] = {"id": 900 + i, "created_at": created.isoformat()}
+        return o
+
+    def verdicts(self, orders):
+        return {p.id: score_cluster(c, self.cfg) for c in cluster_orders(orders, self.cfg)
+                for p in c.orders}
+
+    def test_vpn_kind(self):
+        from devguard.asn import AsnDB
+        db = AsnDB(os.path.join(self.tmp.name, "asn.tsv"))
+        self.assertEqual(db.lookup("20.0.1.5").kind, "vpn")
+        self.assertIsNone(db.lookup("10.1.2.3").kind)
+
+    def test_one_profile_on_rotating_ips_is_linked(self):
+        bots = [self.order(i, 2 + i, f"10.{i}.{i}.9") for i in range(5)]   # new /24 each
+        humans = [self.order(10 + i, 3 + i, f"10.9{i}.1.1", w=390, h=844) for i in range(3)]
+        humans += [self.order(20 + i, 3000 + i, f"10.8{i}.1.1", w=390, h=844) for i in range(30)]
+        v = self.verdicts(bots + humans)
+        self.assertEqual(len(v["0"].order_ids), 5)
+        self.assertTrue(any("browser fingerprint" in r for r in v["0"].reasons))
+        self.assertEqual(len(v["10"].order_ids), 1)   # common phone, busy all day
+
+    def test_account_batch_links_farm(self):
+        made = GO - timedelta(days=90)
+        farm = [self.order(i, 2 + i, f"10.{i}.0.1", w=390 + i, created=made + timedelta(seconds=40 * i))
+                for i in range(4)]
+        v = self.verdicts(farm)
+        self.assertEqual(len(v["0"].order_ids), 4)
+        self.assertTrue(any("one batch" in r for r in v["0"].reasons))
+
+    def test_vpn_crowded_at_release_only_hits_release_orders(self):
+        bots = [self.order(i, 1 + i, f"20.0.{i}.7", w=1000 + i) for i in range(6)]
+        later = [self.order(50 + i, 7200 + i, f"20.0.9{i}.7", w=390, h=844) for i in range(6)]
+        v = self.verdicts(bots + later)
+        self.assertTrue(any("over-represented" in r for r in v["0"].reasons))
+        self.assertFalse(any("over-represented" in r for r in v["50"].reasons))
+        self.assertTrue(any("registered in NL" in r for r in v["50"].reasons))
+        self.assertEqual(v["50"].decision, "allow")   # a real VPN user hours later
+
+    def test_cart_permalink(self):
+        from devguard.signals import extract
+        b = extract(self.order(1, 5, "10.0.0.1", landing="/cart/44000000000:1"), None)
+        self.assertTrue(b.cart_permalink)
+        self.assertFalse(extract(self.order(1, 5, "10.0.0.1", landing="/products/x"), None).cart_permalink)
+
+
 if __name__ == "__main__":
     unittest.main()

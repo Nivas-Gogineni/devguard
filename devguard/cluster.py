@@ -12,7 +12,8 @@ from datetime import datetime
 from .normalize import (FREEMAIL, Address, Email, normalize_email, normalize_name,
                         normalize_phone, parse_address)
 from .signals import (Behavior, DropConfig, burst_concentrated_asns,
-                      burst_concentrated_subnets, extract)
+                      burst_concentrated_batches, burst_concentrated_devices,
+                      burst_concentrated_subnets, extract, lifted_asns)
 
 CATCHALL_MIN_LOCALS = 4  # distinct mailboxes on one private domain within a drop
 BURST_SECONDS = 120      # "proxy burst": same hot subnet, both this soon after a release
@@ -122,6 +123,9 @@ class Cluster:
     catchall_domains: set[str] = field(default_factory=set)
     hot_subnets: set[str] = field(default_factory=set)
     burst_asns: set[int] = field(default_factory=set)
+    hot_devices: set[str] = field(default_factory=set)      # one browser profile at release
+    account_batches: set[str] = field(default_factory=set)  # accounts made in one batch
+    lifted_asns: set[int] = field(default_factory=set)      # network over-represented at release
 
 
 def find_catchall_domains(prepped: list[Prepared]) -> set[str]:
@@ -151,6 +155,9 @@ def cluster_orders(orders: list[dict], cfg: DropConfig | None = None) -> list[Cl
     rows = [(p.buyer_key, p.behavior, p.id in in_burst_ids) for p in prepped]
     burst_hot = burst_concentrated_subnets(rows)
     burst_asn = burst_concentrated_asns(rows)
+    hot_dev = burst_concentrated_devices(rows)
+    hot_batch = burst_concentrated_batches(rows)
+    lifted = lifted_asns(rows, (cfg or DropConfig()).expected_burst_share)
     blocks: dict[tuple, list[str]] = defaultdict(list)
     for p in prepped:
         if p.email:
@@ -162,6 +169,12 @@ def cluster_orders(orders: list[dict], cfg: DropConfig | None = None) -> list[Cl
         # so a campus network or VPN exit whose users arrive all day never links.
         if p.id in in_burst_ids and p.behavior.subnet in burst_hot:
             blocks[("proxy-burst", p.behavior.subnet)].append(p.id)
+        # Same idea for a bot profile reused on every task, and for a batch of farm
+        # accounts: crowded at release, quiet otherwise.
+        if p.id in in_burst_ids and p.behavior.device in hot_dev:
+            blocks[("device-burst", p.behavior.device)].append(p.id)
+        if p.id in in_burst_ids and p.behavior.account_batch in hot_batch:
+            blocks[("account-batch", p.behavior.account_batch)].append(p.id)
         if p.phone:
             blocks[("phone", p.phone)].append(p.id)
     for (kind, _), ids in blocks.items():
@@ -193,4 +206,12 @@ def cluster_orders(orders: list[dict], cfg: DropConfig | None = None) -> list[Cl
                         if p.behavior.asn and p.behavior.asn.asn in burst_asn}
         c.catchall_domains = {p.email.domain for p in c.orders
                               if p.email and p.email.domain in catchall}
+        c.hot_devices = {p.behavior.device for p in c.orders if p.behavior.device in hot_dev}
+        c.account_batches = {p.behavior.account_batch for p in c.orders
+                             if p.behavior.account_batch in hot_batch}
+        # only orders that themselves came in the release burst: a real customer on the
+        # same VPN hours later isn't part of what made the network look crowded
+        c.lifted_asns = {p.behavior.asn.asn for p in c.orders
+                         if p.id in in_burst_ids and p.behavior.asn
+                         and p.behavior.asn.asn in lifted}
     return list(clusters.values())

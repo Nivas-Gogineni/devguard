@@ -160,9 +160,29 @@ def _behavior(c: Cluster, cfg: DropConfig, n: int, add, repeat_customer: bool = 
     if "hosting" in kinds:
         a = kinds["hosting"]
         add(25, f"datacenter/cloud network AS{a.asn} {a.name}")
+    if "vpn" in kinds:
+        a = kinds["vpn"]
+        add(15, f"consumer VPN AS{a.asn} {a.name}")
     if c.burst_asns:
         add(20, "network seen almost only at release (ISP proxy provider): "
                 + ", ".join(f"AS{a}" for a in sorted(c.burst_asns)))
+    if c.lifted_asns:
+        add(15, "network over-represented at release (VPN/proxy shared with real users): "
+                + ", ".join(f"AS{a}" for a in sorted(c.lifted_asns)))
+    abroad = sorted({(b.asn.country, b.ship_country) for b in bs if b.asn and b.ship_country
+                     and b.asn.kind != "relay" and b.asn.country not in ("", "ZZ", b.ship_country)})
+    if abroad:
+        add(10, "IP registered in " + ", ".join(f"{ip} but ships to {to}" for ip, to in abroad))
+    if c.hot_devices:
+        add(20, f"same browser fingerprint on {len({p.buyer_key for p in c.orders if p.behavior.device in c.hot_devices})}"
+                " buyers at release (one bot profile, rotating IPs)")
+    if c.account_batches:
+        add(20, "accounts created in one batch: " + ", ".join(sorted(c.account_batches))
+                + " (account farm)")
+    permalink = [b for b in bs if b.cart_permalink]
+    if permalink and len(permalink) * 2 >= n:
+        add(10, f"{len(permalink)}/{n} checkouts opened straight from a cart permalink "
+                "(skipped the product page)")
     bins = [b.card[0] for b in bs if b.card]
     if any(x in cfg.virtual_card_bins for x in bins):
         add(15, "virtual/prepaid card BIN")

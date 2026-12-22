@@ -31,6 +31,8 @@ SKUS = ["TEE-WHT-M", "TEE-BLK-L", "JOGGER-GRY-M", "HOODIE-BLK-XL", "SHORTS-NVY-L
 DROP_START = datetime(2026, 11, 28, 17, 0, tzinfo=timezone.utc)
 RESTOCK = DROP_START + timedelta(minutes=45)
 VARIANT_ID = {sku: 44000000000 + i for i, sku in enumerate(SKUS)}
+# Everyday catalog: not part of the drop, bought in the day before it.
+REGULAR = {"BASICS-TEE-M": 43000000001, "CAP-BLK": 43000000002, "SOCKS-3PK": 43000000003}
 NORMAL_BINS = ["414720", "531993", "440066", "379011", "601100", "426684", "542418", "483313"]
 VIRTUAL_BINS = ["999101", "999202"]  # fake BINs standing in for virtual-card issuers
 CODES = ["WELCOME10", "CREATOR-ALEX", "CREATOR-JORDAN", "BFCM20"]
@@ -38,6 +40,12 @@ UAS = ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1
        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
        "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"]
+# Common browser windows per user agent above, so real shoppers share a few fingerprints.
+WINDOWS = {0: [(390, 844), (393, 852), (430, 932)], 1: [(1920, 1080), (1536, 864)],
+           2: [(1440, 900), (1512, 982)], 3: [(412, 915), (384, 832)]}
+LANGS = ["en-US"] * 8 + ["en-US,es;q=0.9", "en-GB", "es-US"]
+VPN_NAME = "Shieldline VPN Ltd"  # fictional consumer VPN provider
+VPN_ASN = 65400
 BOT_UAS = ["python-requests/2.32.3", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36"]
 
 
@@ -48,26 +56,34 @@ TACTICS = {
     "naive": {"datacenter", "headless"},
     # ISP proxy blocks + instant tasks: what the default `ring` actors do.
     "ispproxy": set(),
-    # Same, but with bought / aged accounts instead of guest checkout.
-    "farm": {"aged_accounts"},
-    # A fresh residential IP per task, so no /24 or ASN ever looks crowded.
+    # Same, but with farm accounts: created in bulk by a script, then aged for months.
+    "farm": {"aged_accounts", "batch_accounts"},
+    # A fresh residential IP per task, so no /24 or network looks crowded.
     "resi": {"residential"},
+    # A consumer VPN to mask the IP; its exits are shared with real shoppers all day.
+    "vpn": {"vpn", "browser"},
     # Task delays push checkouts minutes past the release, outside the burst window.
     "stagger": {"staggered"},
     # Distinct normal cards, a real browser, no creator code, sizes spread out.
     "clean": {"real_cards", "browser", "no_codes", "size_spread"},
+    # Residential IPs + an antidetect browser that randomizes the fingerprint per task.
+    "antidetect": {"residential", "antidetect"},
     # Everything at once: nothing left that devguard can see after checkout.
     "stealth": {"residential", "staggered", "aged_accounts", "real_cards", "browser",
-                "no_codes", "size_spread"},
+                "no_codes", "size_spread", "antidetect", "product_page"},
     # Stealth, but all orders ship to one jigged address (a reseller's warehouse).
     "stealthjig": {"residential", "staggered", "aged_accounts", "real_cards", "browser",
-                   "no_codes", "size_spread", "one_address"},
+                   "no_codes", "size_spread", "antidetect", "product_page", "one_address"},
 }
 
 
 class Gen:
     def __init__(self, seed: int, email_space: int = 999):
         self.r = random.Random(seed)
+        # Fields added later (fingerprints, landing pages, VPN exits) draw from their own
+        # generator so every original field of a given seed stays the same.
+        self.rx = random.Random(seed * 7919 + 1)
+        self.profiles: dict[str, list] = {}
         self.email_space = email_space
         self.n = 0
         self.orders: list[dict] = []
@@ -123,15 +139,19 @@ class Gen:
         self.hosting_asn = {name: 65100 + i for i, name in enumerate(self.HOSTING)}
         self.relay_nets = [self.carve(65200, "SYNTH-AKAMAI Private Relay egress") for _ in range(4)]
         self.vpn_nets = [self.carve(self.hosting_asn[self.HOSTING[0]], self.HOSTING[0])]
+        # A consumer VPN with exits at home and abroad. Real shoppers use it all day.
+        self.vpn_exits = ([self.carve(VPN_ASN, VPN_NAME, "US", rng=self.rx) for _ in range(4)]
+                          + [self.carve(VPN_ASN, VPN_NAME, "NL", rng=self.rx) for _ in range(4)])
 
-    def carve(self, asn, name):
+    def carve(self, asn, name, country="US", rng=None):
         """Assign a fresh /24 to `asn`; returns its 'a.b.c' prefix."""
+        r = rng or self.r
         while True:
-            net = f"{self.r.randint(24, 223)}.{self.r.randint(0, 255)}.{self.r.randint(0, 255)}"
+            net = f"{r.randint(24, 223)}.{r.randint(0, 255)}.{r.randint(0, 255)}"
             if net not in self.taken:
                 self.taken.add(net)
                 lo = int(ipaddress.ip_address(f"{net}.0"))
-                self.asn_rows.append((lo, lo + 255, asn, "US", name))
+                self.asn_rows.append((lo, lo + 255, asn, country, name))
                 return net
 
     def asn_table(self) -> list[str]:
@@ -160,20 +180,23 @@ class Gen:
             if roll < 0.03:     # iCloud Private Relay users: many real buyers, few IPs
                 subnet = self.r.choice(self.relay_nets)
             elif roll < 0.04:   # real shopper on a commercial VPN (exits from hosting)
-                subnet = self.r.choice(self.vpn_nets)
+                self.r.choice(self.vpn_nets)  # keep the original draw sequence
+                subnet = self.rx.choice(self.vpn_exits)
         has_acct = self.r.random() < 0.55
         cust = {}
         if has_acct:
             self.n_cust = getattr(self, "n_cust", 0) + 1
             cust = {"id": 7000000 + self.n_cust, "orders_count": self.r.randint(1, 20),
-                    "created_at": (t - timedelta(days=self.r.randint(20, 1200))).isoformat()}
+                    # any time of day, not the order's own time of day N days back
+                    "created_at": (t - timedelta(days=self.r.randint(20, 1200),
+                                                 seconds=self.rx.randint(0, 86399))).isoformat()}
         return {"client_details": {"browser_ip": self.ip(subnet), "user_agent": self.r.choice(UAS)},
                 "customer": cust,
                 "discount_codes": [{"code": self.r.choice(CODES)}] if self.r.random() < 0.2 else [],
                 "payment_details": self.card(NORMAL_BINS)}
 
     def emit(self, *, first, last, email, phone, pl, address1, address2="", t, qty, actor, bot,
-             beh=None, sku=None):
+             beh=None, sku=None, flags=()):
         self.n += 1
         beh = beh or self.legit_behavior(t)
         sku = sku or self.r.choice(SKUS)
@@ -188,9 +211,56 @@ class Gen:
                                  "address2": address2, "city": pl["city"],
                                  "province_code": pl["state"], "zip": pl["zip"],
                                  "country_code": "US", "phone": phone},
-            "line_items": [{"sku": sku, "variant_id": VARIANT_ID[sku], "quantity": qty}],
+            "line_items": [{"sku": sku, "variant_id": VARIANT_ID.get(sku) or REGULAR[sku],
+                            "quantity": qty}],
             "_truth": {"actor": actor, "is_bot": bot},
         })
+        self.browser_and_landing(self.orders[-1], actor, bot, sku, flags)
+
+    # ---------- fingerprint + landing page (own RNG)
+    def legit_device(self, ua):
+        i = UAS.index(ua) if ua in UAS else self.rx.randrange(len(UAS))
+        w, h = self.rx.choice(WINDOWS[i])
+        return UAS[i], w, h, self.rx.choice(LANGS)
+
+    def bot_device(self, actor):
+        """60% of bot operators reuse one or two browser profiles on every task; the rest
+        run an antidetect browser that randomizes them per task."""
+        if actor not in self.profiles:
+            if self.rx.random() < 0.6:
+                # each operator sets its own window size in the bot's browser settings
+                self.profiles[actor] = [(self.rx.choice(UAS), self.rx.randint(1000, 1900),
+                                         self.rx.randint(600, 1080), "en-US")
+                                        for _ in range(self.rx.randint(1, 2))]
+            else:
+                self.profiles[actor] = []
+        pool = self.profiles[actor]
+        return self.rx.choice(pool) if pool else None
+
+    def browser_and_landing(self, o, actor, bot, sku, profile_flags=()):
+        cd = o["client_details"]
+        if "browser_width" not in cd:
+            dev = None
+            if bot and "antidetect" not in profile_flags:
+                dev = self.bot_device(actor)
+            if dev is None:
+                dev = self.legit_device(cd.get("user_agent"))
+            ua, w, h, lang = dev
+            if cd.get("user_agent") not in BOT_UAS:   # keep headless/request-mode UAs
+                cd["user_agent"] = ua
+            cd.update(browser_width=w, browser_height=h, accept_language=lang)
+        vid = o["line_items"][0]["variant_id"]
+        if bot and "product_page" not in profile_flags and self.rx.random() < 0.7:
+            o["landing_site"] = f"/cart/{vid}:{o['line_items'][0]['quantity']}"
+            o["referring_site"] = ""
+        elif not bot and self.rx.random() < 0.03:  # a creator's shared cart link
+            o["landing_site"] = f"/cart/{vid}:1"
+            o["referring_site"] = "https://www.instagram.com/"
+        else:
+            o["landing_site"] = self.rx.choice(["/", f"/products/{(sku or 'item').lower()}"])
+            o["referring_site"] = self.rx.choice(["", "https://www.google.com/",
+                                                  "https://www.instagram.com/",
+                                                  "https://www.tiktok.com/"])
 
     def legit_time(self):
         roll = self.r.random()
@@ -264,6 +334,7 @@ class Gen:
         sku, code = self.r.choice(SKUS), self.r.choice(CODES[1:3])
         drop_pl = self.place()
         unit = str(self.r.randint(1, 30))
+        farm_made = (DROP_START - timedelta(days=self.rx.randint(30, 300))).replace(minute=0)
         for _ in range(n_orders):
             start = self.r.choice([DROP_START, DROP_START, RESTOCK])
             if "staggered" in f_:   # task delays spread checkouts past the release burst
@@ -272,6 +343,8 @@ class Gen:
                 t = self.bot_time()
             if "residential" in f_:  # rotating residential proxies: a new home IP per task
                 ip = self.ip(None)
+            elif "vpn" in f_:        # a consumer VPN, exits shared with real users
+                ip = self.ip(self.rx.choice(self.vpn_exits))
             else:
                 ip = self.ip(self.r.choice(pool))
             if "headless" in f_:
@@ -283,8 +356,12 @@ class Gen:
             cust = {}
             if "aged_accounts" in f_:  # account farm: bought or warmed-up old accounts
                 self.n_cust = getattr(self, "n_cust", 0) + 1
+                made = t - timedelta(days=self.r.randint(30, 400),
+                                     seconds=self.rx.randint(0, 86399))
+                if "batch_accounts" in f_:  # created in bulk by a script, then aged
+                    made = farm_made + timedelta(seconds=self.rx.randint(0, 540))
                 cust = {"id": 7000000 + self.n_cust, "orders_count": self.r.randint(1, 8),
-                        "created_at": (t - timedelta(days=self.r.randint(30, 400))).isoformat()}
+                        "created_at": made.isoformat()}
             if "real_cards" in f_:
                 pay = self.card(NORMAL_BINS)
             else:
@@ -304,8 +381,25 @@ class Gen:
                 a1 = self.address1(pl)
             self.emit(first=f, last=l, email=self.email_for(f, l), phone=self.phone(), pl=pl,
                       address1=a1, t=t, qty=self.r.choice([1, 2]), actor=f"{profile}-{idx}",
-                      bot=True, beh=beh,
+                      bot=True, beh=beh, flags=f_,
                       sku=None if "size_spread" in f_ else (sku if self.r.random() < 0.8 else None))
+
+    def background(self, count):
+        """Ordinary orders in the 24h before the drop (everyday catalog). A live store's
+        window always holds these, and they show which networks and browser fingerprints
+        are everyday traffic before the release burst starts. Drawn from the separate
+        generator so the drop itself is unchanged."""
+        main, self.r = self.r, self.rx
+        try:
+            for i in range(count):
+                f, l = self.person()
+                pl = self.place()
+                t = DROP_START - timedelta(seconds=self.r.uniform(60, 24 * 3600))
+                self.emit(first=f, last=l, email=self.email_for(f, l), phone=self.phone(),
+                          pl=pl, address1=self.address1(pl), t=t, qty=1,
+                          actor=f"regular-{i}", bot=False, sku=self.r.choice(list(REGULAR)))
+        finally:
+            self.r = main
 
     # ---------- legit shoppers
     def legit(self, count):
@@ -393,7 +487,7 @@ class Gen:
 def generate(seed: int = 7, legit: int = 3000, households: int = 150, buildings: int = 60,
              resellers: int = 15, rings: int = 5, campuses: int = 3,
              tactics: dict[str, int] | None = None, tactic_orders: tuple[int, int] = (8, 40),
-             email_space: int = 999) -> tuple[list[dict], dict, list[str]]:
+             email_space: int = 999, background: int = 0) -> tuple[list[dict], dict, list[str]]:
     """Returns (orders, drop_config_dict, asn_table_lines).
     `tactics` maps a TACTICS profile to how many rings run it."""
     g = Gen(seed, email_space)
@@ -410,6 +504,7 @@ def generate(seed: int = 7, legit: int = 3000, households: int = 150, buildings:
     for profile, count in (tactics or {}).items():
         for i in range(count):
             g.tactic_ring(profile, i, n_orders=g.r.randint(*tactic_orders))
+    g.background(background)
     g.r.shuffle(g.orders)
     drop = {"go_live": DROP_START.isoformat(), "restocks": [RESTOCK.isoformat()],
             "limited_variants": [str(v) for v in VARIANT_ID.values()],
