@@ -26,6 +26,7 @@ devguard/
   webhook.py     Shopify orders/create receiver: HMAC check, engine, sweep, tags (dry run by default)
   shopify.py     Admin GraphQL calls: refill fields 2026-10 payloads dropped, add tags
   replay.py      benchmark: up to ~100k labeled orders, in-process or through the webhook
+  learn.py       hand-set points vs. weights learned from a public fraud dataset
 tests/           unit tests
 ```
 
@@ -150,6 +151,32 @@ stops VPN exits, campus networks, Private Relay and popular phones from being li
 **Don't oversell this.** The generator and the detector were written by the same person, so
 the detector knows every trick the generator uses. These numbers show the pipeline works,
 not that it works on real orders. The useful next step is making the data harder (see below).
+
+## Hand-set points vs. learned weights (public data)
+
+`python3 -m devguard.learn` fits a logistic regression on the
+[Fraud E-commerce](https://www.kaggle.com/datasets/vbinh002/fraud-ecommerce) dataset
+(151,112 purchases, 9.4% fraud) and compares it with devguard's points on the same signals.
+Put `Fraud_Data.csv` in `data/external/` (ignored by git). It compares a mapping of a few
+signals, not devguard itself: the data has no release time, address, email, card, user agent
+or network owner, and its label is payment fraud, not "bot at a drop".
+
+| test | devguard points (ROC AUC / avg precision) | learned weights | random |
+|---|---|---|---|
+| A. unseen device/IP groups | 0.771 / 0.584 | 0.809 / 0.638 | 0.5 / 0.096 |
+| B. train Jan-May, test Jun-Dec | 0.500 / 0.045 | 0.614 / 0.096 | 0.5 / 0.045 |
+| C. as A, minus purchases within 10 s of signup | 0.500 / 0.046 | 0.583 / 0.080 | 0.5 / 0.046 |
+
+- **Test A looks good because of one pattern.** 7,600 frauds (54%) were bought exactly one
+  second after signup, all in January 2015, nearly all in device rings. After the sweep
+  devguard's points hold 99.8% of them, at 99.7% precision.
+- **On the other 46% of the fraud, devguard's points do no better than guessing**, and the
+  learned model does only a little better.
+- **The data can't say whether +20 or +15 is right.** The four ring signals fire together on
+  the same rows, so their separate weights aren't identifiable. No points were changed.
+- The one clue that held up over time is a device id seen before (about 23% fraud from
+  May on, against 3-4%). It doesn't carry over: this data has a true device id, while
+  devguard's fingerprint (user agent, window size, language) is shared by thousands of real phones.
 
 ## Hooking it to a store
 

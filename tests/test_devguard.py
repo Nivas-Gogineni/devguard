@@ -454,5 +454,36 @@ class EvasionSignals(unittest.TestCase):
         self.assertFalse(extract(self.order(1, 5, "10.0.0.1", landing="/products/x"), None).cart_permalink)
 
 
+class Learn(unittest.TestCase):
+    def test_fit_recovers_known_log_odds(self):
+        import math
+        from devguard.learn import fit
+        # 10% fraud without the signal, 50% with it: weight = log-odds difference
+        xs = [(0,)] * 10000 + [(1,)] * 10000
+        ys = [1] * 1000 + [0] * 9000 + [1] * 5000 + [0] * 5000
+        w = fit(xs, ys, l2=1e-6)
+        self.assertAlmostEqual(w[0], math.log(1 / 9), places=3)
+        self.assertAlmostEqual(w[1], math.log(9), places=3)
+
+    def test_fit_survives_a_perfect_signal(self):
+        from devguard.learn import fit
+        w = fit([(1,)] * 50 + [(0,)] * 50, [1] * 50 + [0] * 49 + [1])
+        self.assertTrue(0 < w[1] < 20)
+
+    def test_ties_are_not_ranked_by_row_order(self):
+        from devguard.learn import ranking
+        self.assertEqual(ranking([5, 5, 5, 5], [1, 1, 0, 0]), (0.5, 0.5))
+        self.assertEqual(ranking([9, 9, 1, 1], [1, 1, 0, 0]), (1.0, 1.0))
+
+    def test_features_never_look_ahead(self):
+        from devguard.learn import add_features, after_sweep, hand_score
+        rows = [{"device": "d", "net": 1, "signup": 10.0 * i - 1, "t": 10.0 * i, "y": 1}
+                for i in range(6)]
+        add_features(rows)
+        self.assertEqual([r["x"][2] for r in rows], [0, 0, 0, 1, 1, 1])
+        self.assertEqual([hand_score(r["x"]) for r in rows], [25, 25, 25, 100, 100, 100])
+        self.assertEqual(len(after_sweep(rows)), 6)
+
+
 if __name__ == "__main__":
     unittest.main()
