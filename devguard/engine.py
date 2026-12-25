@@ -175,7 +175,7 @@ class Engine:
             link_keys.append(("s", b.subnet))
             if not relay:
                 count_keys.append(("s", b.subnet))
-        if b.asn and not relay:
+        if b.asn and b.asn.asn and not relay:
             count_keys.append(("a", b.asn.asn))
         for k, v in (("d", b.device), ("b", b.account_batch)):
             if v is not None:

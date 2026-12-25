@@ -17,6 +17,7 @@ Pure Python standard library, no dependencies (Python 3.10+).
 devguard/
   signals.py     behavioral signals: go-live timing, proxy subnets, automation UA, card BINs, codes
   asn.py         offline IP -> network (ASN) lookup: datacenter, privacy-relay and proxy networks
+  netlists.py    downloads real VPN, Tor, datacenter and Private Relay address lists
   normalize.py   email (gmail dots, +tags), phone, name, address parsing (jig prefix, suffix, unit)
   cluster.py     blocking + fuzzy address match + union-find -> clusters with link reasons
   engine.py      the same clustering, incremental: ~0.07 ms per new order at 146k orders
@@ -27,6 +28,7 @@ devguard/
   shopify.py     Admin GraphQL calls: refill fields 2026-10 payloads dropped, add tags
   replay.py      benchmark: up to ~100k labeled orders, in-process or through the webhook
   learn.py       hand-set points vs. weights learned from a public fraud dataset
+  seed.py        fill a development store with labeled fake orders, then grade devguard on them
   report.py      load a past drop (JSON, Shopify CSV export, webhook database) into a report
   review.py      local review page: groups, reasons, Hold / Approve, decisions export
 tests/           unit tests
@@ -76,13 +78,13 @@ identities. Hence the behavioral signals.
 | Hundreds of simultaneous tasks, retried through errors | Many orders in one burst | Proxy-burst linking (below); `+15` 3+ checkouts in 10 min |
 | ISP proxies (sold in blocks), residential as backup | Many different buyers from one /24, all at release | **Proxy-burst link**: a /24 with ≥4 buyers within 120s of a release, and ≥80% of its buyers in that window, is treated as one ring; `+20` for it |
 | ISP proxies announced from consumer-looking networks | A whole network (ASN) that only buys at release | `+20` burst-concentrated ASN (needs the ASN table) |
-| Datacenter proxies / cloud-hosted bots | IP owned by a hosting provider | `+25` datacenter network; `+30` ASN you listed in `proxy_asns` |
+| Datacenter proxies / cloud-hosted bots | IP owned by a hosting provider | `+25` cloud/datacenter network (`+15` if VPNs commonly rent from it); `+30` ASN you listed in `proxy_asns` |
 | Request-mode / headless checkout | `client_details.user_agent` | `+35` automation user agent |
 | 3-D Secure auto-approval for virtual cards (Wise named) | Card BIN from a virtual-card issuer | `+15` BIN in `virtual_card_bins`; `+15` 3+ cards from one BIN in a ring |
 | Creator/promo "discount groups" | Same code across linked orders | `+10` shared discount code |
 | Per-size monitors, locked size range | Whole ring buys one variant | `+10` one-variant targeting |
 | Guest mode; generated accounts | No customer record, or a brand-new one | Part of the instant-checkout signal |
-| Consumer VPN to mask the IP | IP on a VPN provider's network, often registered abroad | `+15` VPN network (name match or your `vpn_asns`); `+10` IP registered in another country than the shipping address |
+| Consumer VPN to mask the IP | IP on a VPN provider's network, often registered abroad | `+15` address on a VPN list, a VPN company's network, or your `vpn_asns`; `+20` Tor |
 | VPN / proxy provider shared with real users | A network with normal traffic all day whose buyers still crowd the release | `+15` **over-represented at release**: ≥4 release buyers and ≥4× the normal release share (`expected_burst_share`, default 10%). Only counted against orders that came in the release burst themselves |
 | Rotating residential proxies, one bot profile | A new home IP per task, same user agent + window size + language | **Device-burst link**: a browser fingerprint shared by ≥4 buyers at release and ≥80% of its buyers there links them; `+20` |
 | Account farms (accounts made by script, then aged) | Old accounts created minutes apart | **Account-batch link**: ≥4 release buyers whose accounts were made in the same 10-minute slot (accounts older than 72h); `+20` |
@@ -120,22 +122,50 @@ networks, instant checkout, headless browser) still adds points as usual. Changi
 detail, such as a `+tag` on the email or a new spelling of the address, sends the group down
 the normal disguise-scoring path instead.
 
-## IP-to-network (ASN) lookup
+## VPN, proxy and network lookup
 
-`asn.py` maps each checkout IP to the network that owns it, from a table loaded into memory
-(no API calls at checkout). It uses the five-column format of the free iptoasn.com table
-(`ip2asn-combined.tsv.gz`, IPv4 + IPv6; check its license and refresh it weekly). Download
-it yourself, then add to the drop config:
-
-```json
-"asn_db": "ip2asn-combined.tsv.gz",
-"hosting_asns": [],
-"proxy_asns": []
+```bash
+python3 -m devguard.netlists update          # about 50 MB of public lists into data/net; repeat weekly
+python3 -m devguard.netlists lookup 1.2.3.4  # what devguard thinks of an address
+python3 -m devguard.netlists coverage        # how many known VPN servers it recognizes
 ```
 
-- **hosting**: names of cloud/datacenter providers, plus anything in `hosting_asns`. Worth
-  `+25`, never enough to hold alone, because real shoppers use commercial VPNs that exit
-  from datacenters.
+The webhook uses `data/net` by itself when the drop config names no table; otherwise set
+`"asn_db": "net"` (relative to the config file). Lookups happen in memory: no checkout IP
+leaves your computer. Restart the webhook after updating.
+
+| Source | Used for |
+|---|---|
+| [iptoasn.com](https://iptoasn.com/) | who owns each address, IPv4 and IPv6 |
+| [X4BNet lists_vpn](https://github.com/X4BNet/lists_vpn) | networks of VPN companies and datacenters |
+| NordVPN, Mullvad, Private Internet Access server lists | exact servers, shown by name |
+| Tor Project exit list | Tor |
+| Apple's Private Relay list | iPhone/Safari shoppers to leave alone |
+
+**How many VPNs it recognizes** (25 Dec 2026). Each provider's own list was taken away first, to
+stand in for VPNs that publish none:
+
+| Provider | /24 blocks | seen as VPN | seen as datacenter | missed |
+|---|---|---|---|---|
+| NordVPN | 735 | 73.5% | 25.2% | 1.4% |
+| Mullvad | 269 | 41.3% | 39.8% | 19.0% |
+| Private Internet Access | 195 | 36.4% | 60.0% | 3.6% |
+
+These are the servers people connect to; where traffic leaves can differ. Of 4,000 random
+IPv4 addresses from each of 18 big home and mobile providers, none was called a VPN; the only ones
+called datacenter were 1.6% at one Charter network and 0.05% at CenturyLink.
+
+**A VPN alone never flags anyone.** Many real shoppers use one. With 5-30% of simulated honest
+shoppers moved to real VPN addresses, 0.04-1.0% of them were held and about 6-8% sent to review.
+
+**What it can't see:** residential VPNs and proxies, which borrow real home connections; a
+brand-new VPN server; a private VPN on an ordinary business line. No list solves these.
+devguard relies on behavior there: crowding at release, a reused browser, linked identities.
+
+- **vpn**: `+15`. The IP's country is ignored for VPNs, Tor and datacenters, since those are
+  often registered abroad whoever uses them. On other networks a mismatch is `+10`.
+- **hosting**: `+25` for cloud and datacenter owners (or `hosting_asns`), `+15` when it is a host
+  VPNs commonly rent from or is known only from the datacenter list.
 - **relay**: Akamai, Cloudflare, Fastly and Apple are never treated as suspicious, and their
   addresses never link orders. iCloud Private Relay and Cloudflare WARP send ordinary
   iPhone/Safari shoppers out through them.
@@ -217,6 +247,20 @@ Use a **Shopify development store you own**: never test against a live store you
    `devguard-hold` / `devguard-review` tags; a Shopify Flow on that tag can hold fulfillment.
    Dev Dashboard tokens expire after 24h.
 
+### Fill the store with test orders
+
+```bash
+python3 -m devguard.seed plan --count 50                                 # preview, sends nothing
+python3 -m devguard.seed send --shop your-store.myshopify.com --count 50 # asks for the app's client ID and secret
+python3 -m devguard.seed check orders_export_1.csv                       # after Orders > Export
+```
+
+Shopify allows 5 new orders a minute on a development store, so 50 take about 10 minutes; an
+interrupted run carries on where it stopped. About a quarter come from resellers in disguise.
+It refuses stores that aren't development stores and sends no emails. Orders are tagged
+`devguard-seed`; don't fulfill them, since that can email the made-up addresses. Shopify's API
+can't set an IP, browser or creation time, so this tests identity linking only.
+
 ### API version 2026-10
 
 `SHOPIFY_API_VERSION` defaults to `2026-10`; keep it equal to the webhook's version.
@@ -279,12 +323,12 @@ Without them every common phone looks "busy only at release" in the first second
 
 | | flagged | precision | recall |
 |---|---|---|---|
-| at arrival: hold | 16,269 | 0.998 | 0.770 |
-| at arrival: hold + review | 19,509 | 0.977 | 0.904 |
-| eventually: hold | 17,159 | 0.997 | 0.811 |
-| eventually: hold + review | 19,943 | 0.962 | 0.909 |
+| at arrival: hold | 16,166 | 0.999 | 0.765 |
+| at arrival: hold + review | 19,424 | 0.981 | 0.903 |
+| eventually: hold | 17,105 | 0.997 | 0.809 |
+| eventually: hold + review | 19,848 | 0.966 | 0.909 |
 
-57 honest orders held out of 125,129. In-process: 3,800 orders/s, median 0.07 ms per
+46 honest orders held out of 125,129. In-process: 3,800 orders/s, median 0.07 ms per
 order, worst 0.8 s (a busy key flipping in or out of "crowded at release" re-scores every
 group on it). Over HTTP at `large` (29,258 orders, 8 in flight): 2,400 orders/s, median
 2.8 ms round trip.
@@ -297,18 +341,19 @@ group on it). Over HTTP at `large` (29,258 orders, 8 in flight): 2,400 orders/s,
 | clean | 1,098 | 1,090 | 6 | 2 |
 | reseller | 6,271 | 6,271 | 0 | 0 |
 | stealthjig | 1,035 | 1,035 | 0 | 0 |
-| vpn | 1,297 | 1,204 | 89 | 4 |
+| vpn | 1,297 | 1,161 | 129 | 7 |
 | ring | 3,014 | 2,721 | 223 | 70 |
 | resi | 1,165 | 702 | 323 | 140 |
 | stagger | 1,165 | 313 | 592 | 260 |
 | antidetect | 1,304 | 125 | 848 | 331 |
 | stealth | 1,106 | 1 | 0 | 1,105 |
-| legit | 75,000 | 19 | 115 | 74,866 |
-| house | 7,500 | 24 | 568 | 6,908 |
-| regular (pre-drop) | 37,500 | 8 | 9 | 37,483 |
+| legit | 75,000 | 14 | 62 | 74,924 |
+| house | 7,500 | 20 | 546 | 6,934 |
+| regular (pre-drop) | 37,500 | 8 | 4 | 37,488 |
 
 What the VPN / fingerprint / account-batch / cart-link signals added (`large`, same
-orders scored with them switched off and on):
+orders scored with them switched off and on, measured before the VPN scoring change above;
+`vpn` is now 91% held, 8% review):
 
 | actor | held before | held after | review after |
 |---|---|---|---|

@@ -213,7 +213,7 @@ def lifted_asns(rows, expected: float) -> set[int]:
     beyond normal: a VPN or proxy provider that bots share with real users."""
     total, burst = defaultdict(set), defaultdict(set)
     for buyer, b, in_burst in rows:
-        if b.asn and _not_relay(b):
+        if b.asn and b.asn.asn and _not_relay(b):
             total[b.asn.asn].add(buyer)
             if in_burst:
                 burst[b.asn.asn].add(buyer)
@@ -225,4 +225,4 @@ def burst_concentrated_asns(rows: list[tuple[str, Behavior, bool]]) -> set[int]:
     ISP-proxy provider's addresses are only used when the bots fire. This finds proxy
     networks by *when* they show up, without needing their names.
     `rows` is (buyer_key, Behavior, in_burst)."""
-    return _concentrated(rows, lambda b: b.asn.asn if b.asn and _not_relay(b) else None)
+    return _concentrated(rows, lambda b: (b.asn.asn or None) if b.asn and _not_relay(b) else None)

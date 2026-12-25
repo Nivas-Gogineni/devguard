@@ -444,7 +444,9 @@ class EvasionSignals(unittest.TestCase):
         v = self.verdicts(bots + later)
         self.assertTrue(any("over-represented" in r for r in v["0"].reasons))
         self.assertFalse(any("over-represented" in r for r in v["50"].reasons))
-        self.assertTrue(any("registered in NL" in r for r in v["50"].reasons))
+        # the VPN is already counted; its foreign registration must not count again
+        self.assertFalse(any("registered in" in r for r in v["50"].reasons))
+        self.assertTrue(any("consumer VPN" in r for r in v["50"].reasons))
         self.assertEqual(v["50"].decision, "allow")   # a real VPN user hours later
 
     def test_cart_permalink(self):
@@ -587,6 +589,205 @@ class Review(unittest.TestCase):
         self.assertEqual(srv.app.labels(), {})
         self.assertEqual(call("POST", "/api/decide", js, ok), 200)
         self.assertEqual(call("POST", "/api/decide", js, "[1]"), 400)
+
+
+class Seed(unittest.TestCase):
+    """seed.py against a fake Shopify."""
+    def setUp(self):
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.state = os.path.join(d.name, "seed", "state.json")
+        self.csv = os.path.join(d.name, "export.csv")
+        self.made, self.dev, self.fail = [], True, []
+        for target, new in (("devguard.seed.shopify.graphql", self.graphql),
+                            ("builtins.print", lambda *a, **k: None)):
+            p = mock.patch(target, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def graphql(self, query, variables):
+        if "partnerDevelopment" in query:
+            return {"shop": {"name": "T", "currencyCode": "USD",
+                             "plan": {"partnerDevelopment": self.dev, "publicDisplayName": "Basic"}}}
+        if self.fail:
+            err = self.fail.pop(0)
+            if isinstance(err, BaseException):
+                raise err
+            return {"orderCreate": {"order": None, "userErrors": [{"message": err}]}}
+        self.assertEqual(variables["options"], {"sendReceipt": False, "sendFulfillmentReceipt": False})
+        self.made.append(variables["order"])
+        n = len(self.made)
+        return {"orderCreate": {"order": {"id": f"gid://shopify/Order/{n}", "name": f"#{1000 + n}"},
+                                "userErrors": []}}
+
+    def send(self, count=40, waits=None):
+        from devguard.seed import send
+        return send("t.myshopify.com", count, 7, self.state, sleep=(waits if waits is not None else []).append)
+
+    def test_plan_is_repeatable_and_sized(self):
+        from devguard.seed import plan
+        for n in (4, 20, 50, 200):
+            a = plan(n)
+            self.assertEqual([o["id"] for o in a], [o["id"] for o in plan(n)])
+            self.assertEqual(len(a), n)
+            self.assertTrue(any(o["_truth"]["is_bot"] for o in a))
+
+    def test_refuses_a_live_store(self):
+        self.dev = False
+        with self.assertRaisesRegex(RuntimeError, "not a development store"):
+            self.send()
+        self.assertEqual(self.made, [])
+
+    def test_paces_and_waits_out_the_limit(self):
+        self.fail = ["You have reached the limit of 5 orders per minute"]
+        waits = []
+        self.send(10, waits)
+        self.assertEqual((len(self.made), waits.count(60), waits.count(12.5)), (10, 1, 9))
+
+    def test_interrupted_run_carries_on_without_duplicates(self):
+        self.send(10)
+        full = [o["email"] for o in self.made]
+        os.remove(self.state)
+        self.made = []
+        calls = []
+
+        def stop_after_three(_):
+            calls.append(1)
+            if len(calls) == 3:
+                raise KeyboardInterrupt
+        from devguard.seed import send
+        with self.assertRaises(KeyboardInterrupt):
+            send("t.myshopify.com", 10, 7, self.state, sleep=stop_after_three)
+        self.send(10)
+        self.assertEqual([o["email"] for o in self.made], full)
+        with self.assertRaisesRegex(RuntimeError, "another run"):
+            self.send(12)
+
+    def test_other_errors_stop_the_run(self):
+        self.fail = ["Zip is invalid"]
+        with self.assertRaisesRegex(RuntimeError, "Zip is invalid"):
+            self.send(10)
+
+    def test_check_grades_an_export(self):
+        import csv
+        from devguard.seed import check
+        self.send(40)
+        cols = ("Name,Email,Created at,Lineitem quantity,Lineitem name,Lineitem sku,Shipping Name,"
+                "Shipping Address1,Shipping Address2,Shipping City,Shipping Zip,Id").split(",")
+        with open(self.csv, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(cols)
+            for i, o in enumerate(self.made):
+                a, li = o["shippingAddress"], o["lineItems"][0]
+                w.writerow([f"#{1001 + i}", o["email"], f"2026-12-25 12:{i:02d}:00 -0500",
+                            li["quantity"], li["title"], li["sku"],
+                            f"{a['firstName']} {a['lastName']}", a["address1"], a.get("address2", ""),
+                            a["city"], "'" + a["zip"], i + 1])
+        out = check(self.csv, self.state)
+        self.assertIn("40 of 40 seeded orders found, 10 from resellers", out)
+        self.assertRegex(out, r"hold +\d+ flagged +100% were resellers")
+
+
+class NetLists(unittest.TestCase):
+    def setUp(self):
+        import contextlib
+        import gzip
+        import io
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+        out = contextlib.redirect_stdout(io.StringIO())
+        out.__enter__()
+        self.addCleanup(out.__exit__, None, None, None)
+        rows = ["20.0.0.0\t20.0.255.255\t100\tUS\tPLAIN-NET Plain Org",
+                "21.0.0.0\t21.0.255.255\t101\tUS\tCLOUDFLARENET",
+                "22.0.0.0\t22.0.255.255\t102\tSG\tAKAMAI-LINODE-AP Akamai Connected Cloud",
+                "23.0.0.0\t23.0.255.255\t103\tGB\tM247 Europe SRL",
+                "24.0.0.0\t24.0.255.255\t104\tUS\tHome Broadband Inc"]
+        with gzip.open(os.path.join(self.dir, "ip2asn-combined.tsv.gz"), "wt") as f:
+            f.write("\n".join(rows) + "\n")
+
+    def put(self, name, *cidrs):
+        with open(os.path.join(self.dir, name + ".txt"), "w") as f:
+            f.write("\n".join(cidrs) + "\n")
+
+    def kind(self, ip, **kw):
+        from devguard.asn import AsnDB
+        i = AsnDB(self.dir, **kw).lookup(ip)
+        return i and (i.kind, i.label, i.soft)
+
+    def test_lists_and_their_priority(self):
+        self.put("nordvpn", "20.0.1.0/24")
+        self.put("vpn-v4", "20.0.2.0/24", "21.0.0.0/16", "99.0.0.0/24")
+        self.put("vpn-v6", "2a00:1::/32")
+        self.put("datacenter-v4", "20.0.0.0/20")
+        self.put("apple-relay", "20.0.3.0/31")
+        self.put("tor", "24.0.0.9/32")
+        self.assertEqual(self.kind("20.0.1.7"), ("vpn", "NordVPN", False))
+        self.assertEqual(self.kind("20.0.2.7"), ("vpn", "", False))
+        self.assertEqual(self.kind("20.0.3.1"), ("relay", "iCloud Private Relay", False))
+        self.assertEqual(self.kind("20.0.3.2"), ("hosting", "", True))
+        self.assertEqual(self.kind("21.0.0.1")[0], "relay")    # Cloudflare WARP stays exempt
+        self.assertEqual(self.kind("22.0.0.1")[0], "hosting")  # Linode isn't Akamai's relay
+        self.assertEqual(self.kind("23.0.0.1"), ("hosting", "", True))
+        self.assertEqual(self.kind("24.0.0.9")[0], "tor")
+        self.assertIsNone(self.kind("24.0.0.8")[0])
+        self.assertEqual(self.kind("2a00:1::5")[0], "vpn")
+        self.assertEqual(self.kind("::ffff:20.0.1.7")[1], "NordVPN")
+        self.assertEqual(self.kind("99.0.0.1")[0], "vpn")      # listed, but no owner on record
+        self.assertIsNone(self.kind("98.0.0.1"))
+        self.assertIsNone(self.kind("not an ip"))
+        self.assertEqual(self.kind("20.0.1.7", proxy_asns=[100])[0], "proxy")
+
+    def test_addresses_without_an_owner_are_not_one_network(self):
+        self.put("vpn-v4", "90.0.0.0/8")
+        from devguard.asn import AsnDB
+        from devguard.engine import Engine
+        cfg = DropConfig(go_live=GO, asn_db=AsnDB(self.dir))
+        orders = [ring_order(i, 2 + i, f"90.{i}.1.1") for i in range(6)]
+        eng = Engine(cfg)
+        for o in orders:
+            eng.add(o)
+        for cs in (cluster_orders(orders, cfg), eng.clusters()):
+            self.assertEqual(len(cs), 6)
+            self.assertFalse(any(c.burst_asns or c.lifted_asns for c in cs))
+
+    def test_a_vpn_alone_never_gets_a_shopper_flagged(self):
+        from devguard.asn import AsnDB
+        self.put("nordvpn", "20.0.1.0/24")
+        cfg = DropConfig(go_live=GO, asn_db=AsnDB(self.dir))
+        for ip in ("20.0.1.7", "22.0.0.1", "23.0.0.1"):
+            o = ring_order(1, 600, ip)
+            o["shipping_address"]["country_code"] = "US"
+            v = score_cluster(cluster_orders([o], cfg)[0], cfg)
+            self.assertEqual(v.decision, "allow", v.reasons)
+
+    def test_update_keeps_good_lists_when_a_source_breaks(self):
+        from devguard.netlists import SOURCES, update
+        self.put("tor", "24.0.0.9/32")
+
+        def get(url):
+            if "torproject" in url:
+                return b"<html>down for maintenance</html>"
+            if "vpn/ipv4" in url:
+                return b"0.0.0.0/0\n" + b"".join(b"20.%d.%d.0/24\n" % (i // 200, i % 200)
+                                                 for i in range(3000))
+            raise OSError("offline")
+        failed = update(self.dir, get)
+        self.assertEqual(failed, len(SOURCES))   # all but one list, plus the owner table
+        self.assertEqual(self.kind("24.0.0.9")[0], "tor")
+        self.assertEqual(self.kind("20.0.5.1")[0], "vpn")
+        self.assertIsNone(self.kind("24.0.0.8")[0])   # 0.0.0.0/0 was thrown away
+        self.assertFalse([f for f in os.listdir(self.dir) if f.endswith(".tmp")])
+
+    def test_provider_list_is_widened_and_ignores_private_addresses(self):
+        from devguard.netlists import parse_servers
+        raw = b'[{"station": "89.35.28.131", "lan": "10.8.0.1", "version": "2.1.0"}]'
+        self.assertEqual(list(parse_servers(raw)), ["89.35.28.0/24"])
+        with self.assertRaises(ValueError):
+            list(parse_servers(b"<html>1.2.3.4</html>"))
 
 
 if __name__ == "__main__":

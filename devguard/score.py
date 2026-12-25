@@ -154,24 +154,32 @@ def _behavior(c: Cluster, cfg: DropConfig, n: int, add, repeat_customer: bool = 
         add(35, "automation user agent (headless browser / HTTP library)")
     if c.hot_subnets:
         add(20, f"IP subnet crowded at release (proxy pool): {', '.join(sorted(c.hot_subnets))}")
-    kinds = {b.asn.kind: b.asn for b in bs if b.asn and b.asn.kind}
+    kinds = {b.asn.kind: b.asn for b in
+             sorted((b for b in bs if b.asn and b.asn.kind), key=lambda b: not b.asn.soft)}
     if "proxy" in kinds:
         a = kinds["proxy"]
         add(30, f"known proxy network AS{a.asn} {a.name}")
     if "hosting" in kinds:
         a = kinds["hosting"]
-        add(25, f"datacenter/cloud network AS{a.asn} {a.name}")
+        if a.soft:
+            add(15, f"datacenter network (possibly a VPN) AS{a.asn} {a.name}")
+        else:
+            add(25, f"datacenter/cloud network AS{a.asn} {a.name}")
     if "vpn" in kinds:
         a = kinds["vpn"]
-        add(15, f"consumer VPN AS{a.asn} {a.name}")
+        add(15, f"consumer VPN {a.label or f'AS{a.asn} {a.name}'}")
+    if "tor" in kinds:
+        add(20, "Tor network")
     if c.burst_asns:
         add(20, "network seen almost only at release (ISP proxy provider): "
                 + ", ".join(f"AS{a}" for a in sorted(c.burst_asns)))
     if c.lifted_asns:
         add(15, "network over-represented at release (VPN/proxy shared with real users): "
                 + ", ".join(f"AS{a}" for a in sorted(c.lifted_asns)))
+    # Only for home and mobile networks: a VPN or server is often registered abroad whoever
+    # uses it, so counting the country too would charge a shopper twice for one VPN.
     abroad = sorted({(b.asn.country, b.ship_country) for b in bs if b.asn and b.ship_country
-                     and b.asn.kind != "relay" and b.asn.country not in ("", "ZZ", b.ship_country)})
+                     and b.asn.kind in (None, "proxy") and b.asn.country not in ("", "ZZ", b.ship_country)})
     if abroad:
         add(10, "IP registered in " + ", ".join(f"{ip} but ships to {to}" for ip, to in abroad))
     if c.hot_devices:

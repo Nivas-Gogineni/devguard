@@ -22,6 +22,7 @@ import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import netlists
 from .report import WINDOW_HOURS, build, load_orders
 from .signals import DropConfig
 
@@ -193,7 +194,10 @@ def main(argv=None) -> int:
                 ap.error("--go-live needs a UTC offset, such as -05:00 or Z")
         if a.limit is not None:
             cfg.per_customer_limit = a.limit
-        load_orders(a.orders)  # fail before creating a reviews file next to a wrong path
+        orders = load_orders(a.orders)  # fail before creating a reviews file for a wrong path
+        if any((o.get("client_details") or {}).get("browser_ip") for o in orders):
+            if note := netlists.attach(cfg):
+                print(note)
         app = App(a.orders, cfg, a.reviews or os.path.splitext(a.orders)[0] + ".reviews.db", a.hours)
     except (OSError, ValueError, sqlite3.Error) as e:
         print(f"could not load the drop: {e}", file=sys.stderr)

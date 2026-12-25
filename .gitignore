@@ -12,3 +12,7 @@ __pycache__/
 .venv/
 data/external/
 .DS_Store
+# which orders seed.py created in your store
+data/seed/
+# downloaded network lists (each has its own license)
+data/net/

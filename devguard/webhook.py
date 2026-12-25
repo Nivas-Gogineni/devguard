@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import netlists
 from .engine import Engine
 from .score import Verdict, score_cluster
 from .shopify import API_VERSION, credentials, enrich, retag
@@ -229,6 +230,8 @@ def main():
     a = ap.parse_args()
     global QUIET
     QUIET = a.quiet
+    if note := netlists.attach(DROP):
+        print(note)
     if a.sweep:
         _, changes = sweep(db())
         print(f"sweep done: {len(changes)} order(s) changed")
